@@ -7,6 +7,8 @@ import asyncio
 import base64
 import json
 import os
+import subprocess
+import sys
 from pathlib import Path
 
 from .logging_utils import log_model_start
@@ -17,6 +19,8 @@ MODEL_REPO = "mlx-community/whisper-large-v3-turbo"
 MODEL_REVISION = "a4aaeec0636e6fef84abdcbe3544cb2bf7e9f6fb"
 MODEL_FILES = ("config.json", "weights.safetensors")
 MODEL_IDENTITY = f"{MODEL_REPO}@{MODEL_REVISION}"
+if sys.platform == "win32":
+    from .whisper_torch_model import MODEL_IDENTITY
 SAMPLE_RATE = 16000
 # The decoder has 448 positions; the prompt takes 4 of them.
 MAX_TOKENS = 444
@@ -110,13 +114,14 @@ class WhisperTranscriber:
         directory = await self._model_directory()
         self.log = (self.settings.data / "whisper.log").open("a")
         log_model_start(self.log, MODEL_IDENTITY)
-        env = {**os.environ, "TRANSIROYT_WHISPER_MODEL": str(directory),
+        env = {**os.environ, "TRANSIROYT_WHISPER_MODEL": str(directory), "TRANSIROYT_DEVICE": self.settings.device,
                **({"PYTHONPATH": os.environ["TRANSIROYT_TTS_SITE_PACKAGES"]}
                   if "TRANSIROYT_TTS_SITE_PACKAGES" in os.environ else {})}
         self.process = await asyncio.create_subprocess_exec(
-            str(tts_python(self.settings)), "-B", "-u", str(self.settings.root / "scripts/whisper_worker.py"),
+            str(tts_python(self.settings)), "-B", "-u", str(self.settings.root / "scripts" / ("whisper_torch_worker.py" if sys.platform == "win32" else "whisper_worker.py")),
             stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=self.log, env=env,
-            limit=REPLY_LINE_LIMIT)
+            limit=REPLY_LINE_LIMIT,
+            creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
         try:
             async with asyncio.timeout(300):
                 raw = await self.process.stdout.readline()
@@ -128,6 +133,16 @@ class WhisperTranscriber:
             raise
 
     async def _model_directory(self) -> Path:
+        if sys.platform == "win32":
+            from .whisper_torch_model import model_path
+            cache = self.settings.data / "models/huggingface"
+            if self.allow_download:
+                from .model_downloads import download_model
+                await download_model(self.settings, "speech_check_model", self.download_progress or (lambda *_: None))
+            path = model_path(cache)
+            if not path.is_file():
+                raise WhisperUnavailable("Whisper large-v3-turboが未取得です。ダウンロードを許可してください。")
+            return path
         if self.allow_download and self.download_progress:
             from .model_downloads import download_model
             await download_model(self.settings, "speech_check_model", self.download_progress)

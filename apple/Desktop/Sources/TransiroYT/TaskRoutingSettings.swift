@@ -110,7 +110,7 @@ enum RoutingTask: String, CaseIterable, Identifiable {
     var summary: String {
         switch self {
         case .translation:
-            "字幕を日本語に翻訳します。上から順に試し、訳せなかった区間だけを次のAIに送ります。PLaMoとSarashinaは英語の字幕だけに使い、それ以外の言語では飛ばします。"
+            "字幕を日本語に翻訳します。上から順に試し、訳せなかった区間だけを次のAIに送ります。Sarashinaは英語の字幕だけに使い、それ以外の言語では飛ばします。"
         case .language:
             "字幕の言語が「自動」のとき、字幕の文字から言語を判定します。上から順に試し、失敗したら次へ進みます。音声からの判定はWhisperが行います。"
         case .shortening:
@@ -137,8 +137,8 @@ struct BuiltInEngine {
 
     static func named(_ id: String) -> Self {
         switch id {
-        case "plamo": Self(name: "PLaMo 2B", place: "このMac · 英語のみ",
-                           summary: "このMacで動く英語→日本語の翻訳モデル（Q4_K_M）です。英語以外の字幕では使いません。", icon: "laptopcomputer")
+        case "plamo": Self(name: "PLaMo 2B", place: "このMac",
+                           summary: "このMacで動く日本語への翻訳モデル（Q4_K_M）です。", icon: "laptopcomputer")
         case "gemma": Self(name: "Gemma", place: "このMac",
                            summary: "このMacで動く汎用モデルです。翻訳・言語判定・短縮のすべてに使えます。", icon: "laptopcomputer")
         case "sarashina": Self(name: "Sarashina翻訳", place: "クラウド · 英語のみ · APIキーが必要",

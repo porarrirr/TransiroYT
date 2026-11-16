@@ -8,6 +8,8 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import subprocess
+import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -97,10 +99,14 @@ def model_ready(settings) -> bool:
 def converter_python(settings) -> Path:
     """The dedicated Python 3.11 environment that runs the worker."""
     configured = os.getenv("TRANSIROYT_INDEXTTS_PYTHON")
-    candidates = ([Path(configured)] if configured else []) + [
+    candidates = ([Path(configured)] if configured else []) + ([
+        settings.root / ".local/indextts/Scripts/python.exe",
+        settings.root / "runtime/indextts/python.exe",
+        settings.root / "third_party/index-tts/.venv/Scripts/python.exe",
+    ] if sys.platform == "win32" else [
         settings.root / "third_party/index-tts/.venv/bin/python",  # development checkout
         settings.root / "python-indextts/bin/python3.11",          # bundled runtime
-    ]
+    ])
     for candidate in candidates:
         if candidate.is_file():
             return candidate
@@ -242,7 +248,8 @@ class ReferenceConverter:
             self.process = await asyncio.create_subprocess_exec(
                 str(python), "-B", "-u", str(script),
                 stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=self.log,
-                cwd=str(model_dir(self.settings)), env=env)
+                cwd=str(model_dir(self.settings)), env=env,
+                creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0)
         except BaseException:
             await self._stop()
             raise

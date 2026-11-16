@@ -2,10 +2,22 @@ from __future__ import annotations
 
 import os
 import secrets
+import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 
 ROOT = Path(os.getenv("TRANSIROYT_RESOURCE_ROOT", Path(__file__).resolve().parents[2]))
+
+
+def default_data_dir():
+    if sys.platform == "win32":
+        return Path(os.getenv("LOCALAPPDATA", Path.home() / "AppData/Local")) / "TransiroYT"
+    return ROOT / ".local"
+
+
+def default_device():
+    # Windows inference workers select CUDA when available, otherwise CPU.
+    return "auto" if sys.platform == "win32" else "mps"
 
 
 def load_env() -> None:
@@ -21,8 +33,8 @@ def load_env() -> None:
 @dataclass
 class Settings:
     root: Path = ROOT
-    data: Path = field(default_factory=lambda: Path(os.getenv("TRANSIROYT_DATA_DIR", ROOT / ".local")))
-    device: str = "mps"
+    data: Path = field(default_factory=lambda: Path(os.getenv("TRANSIROYT_DATA_DIR", default_data_dir())))
+    device: str = field(default_factory=default_device)
     steps: int = 4
     voice: str = "落ち着いた、明瞭で自然な日本語のナレーション。"
     cookies_browser: str | None = None
@@ -36,7 +48,7 @@ class Settings:
     def from_env(cls) -> Settings:
         load_env()
         settings = cls(
-            device=os.getenv("TRANSIROYT_DEVICE", "mps"),
+            device=os.getenv("TRANSIROYT_DEVICE", default_device()),
             steps=int(os.getenv("TRANSIROYT_TTS_STEPS", "4")),
             voice=os.getenv("TRANSIROYT_VOICE", cls.voice),
             cookies_browser=os.getenv("TRANSIROYT_COOKIES_BROWSER") or None,

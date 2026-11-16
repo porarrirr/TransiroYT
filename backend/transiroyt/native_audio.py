@@ -7,7 +7,7 @@ from pathlib import Path
 
 @cache
 def _kernel():
-    suffix = ".dylib" if sys.platform == "darwin" else ".so"
+    suffix = {"darwin": ".dylib", "win32": ".dll"}.get(sys.platform, ".so")
     try:
         library = ctypes.CDLL(str(Path(__file__).with_name("_audio_native" + suffix)))
     except OSError as error:

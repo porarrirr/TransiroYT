@@ -7,7 +7,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def build(root=ROOT):
-    suffix = ".dylib" if sys.platform == "darwin" else ".so"
+    suffix = {"darwin": ".dylib", "win32": ".dll"}.get(sys.platform, ".so")
     target = root / "backend/transiroyt" / ("_audio_native" + suffix)
     source = root / "scripts/native_audio/lib.rs"
     temporary = target.with_suffix(suffix + ".tmp")

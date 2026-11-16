@@ -12,6 +12,8 @@ import asyncio
 import hashlib
 import json
 import os
+import subprocess
+import sys
 from pathlib import Path
 
 from .gemma_audio import model_cache
@@ -23,7 +25,8 @@ MODEL_FILE = "MelBandRoformer-kim-ac9b0614.ckpt"
 MODEL_SHA256 = "87201f4d31afb5bc79993230fc49446918425574db48c01c405e44f365c7559e"
 MODEL_SIZE = 913_106_900
 MODEL_IDENTITY = f"kim-melband-roformer:{MODEL_SHA256[:16]}"
-SEPARATION_VERSION = "kim-mlx-fp16-7.7s-overlap0.25-v1"
+SEPARATION_VERSION = ("kim-torch-fp32-7.7s-overlap0.25-v1" if sys.platform == "win32"
+                      else "kim-mlx-fp16-7.7s-overlap0.25-v1")
 INPUT_RATE = 44100
 
 
@@ -97,12 +100,13 @@ class VocalSeparator:
             partial = [directory / "vocals.tmp.wav", directory / "background.tmp.wav"]
             request = {"audio": str(mixture), "model": str(model),
                        "vocals": str(partial[0]), "background": str(partial[1])}
-            env = {**os.environ, **({"PYTHONPATH": os.environ["TRANSIROYT_TTS_SITE_PACKAGES"]}
+            env = {**os.environ, "TRANSIROYT_DEVICE": self.settings.device, **({"PYTHONPATH": os.environ["TRANSIROYT_TTS_SITE_PACKAGES"]}
                                     if "TRANSIROYT_TTS_SITE_PACKAGES" in os.environ else {})}
             process = await asyncio.create_subprocess_exec(
-                str(tts_python(self.settings)), "-B", str(self.settings.root / "scripts/separate_vocals.py"),
+                str(tts_python(self.settings)), "-B", str(self.settings.root / "scripts" / ("separate_vocals_torch.py" if sys.platform == "win32" else "separate_vocals.py")),
                 stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE, env=env, start_new_session=True)
+                stderr=asyncio.subprocess.PIPE, env=env, start_new_session=True,
+                creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
             try:
                 stdout, stderr = await asyncio.wait_for(process.communicate(json.dumps(request).encode()), 7200)
             except BaseException:

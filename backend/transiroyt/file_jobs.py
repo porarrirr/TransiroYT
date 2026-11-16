@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import sys
 import time
 import uuid
 from dataclasses import replace
@@ -49,7 +50,7 @@ def model_status(settings) -> dict:
         server = llama_server_binary()
     except GemmaUnavailable:
         server = None
-    return {
+    status = {
         "coreml_tool": coreml_binary(settings).is_file(),
         "coreml": (settings.data / "models/irodori-coreml-light-int8-v0.2.0/manifest.json").is_file(),
         "llama_server": bool(server and shutil.which(server)),
@@ -62,6 +63,20 @@ def model_status(settings) -> dict:
         "speech_check_model": all(cached(WHISPER_REPO, WHISPER_REVISION, name) for name in WHISPER_FILES),
         "indextts_model": reference_conversion_ready(settings),
     }
+
+    if sys.platform == "win32":
+        from . import torch_tts
+        from .tts import tts_python
+        from .whisper_torch_model import model_path
+        status.update(
+            coreml_tool=False, coreml=False,
+            tts_tool=tts_python(settings).is_file() and (settings.root / "scripts/irodori_worker.py").is_file(),
+            tts_model=(all(cached(torch_tts.MODEL_REPO, torch_tts.MODEL_REVISION, name)
+                           for name in torch_tts.MODEL_FILES)
+                       and cached(torch_tts.CODEC_REPO, torch_tts.CODEC_REVISION, "weights.pth")),
+            speech_check_model=model_path(cache).is_file(),
+        )
+    return status
 
 
 class FileDubbingJobs:
@@ -96,7 +111,7 @@ class FileDubbingJobs:
         language = options.source_language
         if language != "auto" and not language.lower().startswith("ja") and not routes.translation_chain(language):
             raise FileDubbingError(f"原文の言語（{language}）に使える翻訳先がありません。"
-                                   "PLaMo・Sarashinaは英語の原文だけに使います。設定で他の使用先を追加してください。")
+                                   "Sarashinaは英語の原文だけに使います。設定で他の使用先を追加してください。")
         job_id = uuid.uuid4().hex
         if youtube_url:
             youtube_video_id(youtube_url)
@@ -114,37 +129,51 @@ class FileDubbingJobs:
         else:
             dubber = self.dubber_factory(options, self._progress)  # Validates the request first.
         self.job = {"id": job_id, "state": "running", "stage": "prepare", "fraction": 0.0,
-                    "message": "開始しています", "video": str(options.video), "subtitles": str(options.subtitles),
+                    "message": "開始しています", "model": None, "video": str(options.video), "subtitles": str(options.subtitles),
                     "output": str(options.output), "started_at": time.time(), "error": None, "summary": None,
                     "speakers": None, "downloads": {}, "activities": {}}
         self.task = asyncio.create_task(self._run(dubber, self.job, options, youtube_url, youtube_quality, embedded_subtitles))
         return self.public()
 
-    def _progress(self, stage, fraction, message):
+    def _progress(self, stage, fraction, message, *, model=None):
         if self.job and self.job["state"] == "running":
-            self.job["activities"][stage] = {"fraction": round(fraction, 4), "message": message,
-                                             "updated_at": time.time()}
+            existing = self.job["activities"].get(stage)
+            resolved_model = model if model is not None else (existing.get("model") if existing else None)
+            activity = {"fraction": round(fraction, 4), "message": message, "updated_at": time.time()}
+            if resolved_model:
+                activity["model"] = resolved_model
+            self.job["activities"][stage] = activity
             # Reference checks and translation can finish during synthesis.
             # Update their activity rows without moving the main stage backwards.
             stages = {"download": 0, "prepare": 0, "speakers": 1, "reference_conversion": 1, "translation": 2,
                       "synthesis": 3, "mix": 4, "done": 5}
             if stages[stage] < stages[self.job["stage"]]:
                 return
-            if stage != self.job["stage"]:
+            previous_stage = self.job["stage"]
+            if stage != previous_stage:
                 logger.info("File dubbing stage=%s: %s", stage, message)
             self.job.update({"stage": stage, "fraction": round(fraction, 4)})
             if message:
                 self.job["message"] = message
+            if resolved_model:
+                self.job["model"] = resolved_model
+            elif model == "" or stage != previous_stage:
+                self.job["model"] = None
 
-    def _translation_note(self, message):
+    def _translation_note(self, message, *, model=None):
         """Tell the translation row why it waits: a local model is being fetched."""
         if not self.job or self.job["state"] != "running":
             return
         activity = self.job["activities"].get("translation")
         if activity and activity["fraction"] < 1:
-            activity.update(message=message, updated_at=time.time())
+            updates = {"message": message, "updated_at": time.time()}
+            if model:
+                updates["model"] = model
+            activity.update(updates)
             if self.job["stage"] == "translation":
                 self.job["message"] = message
+                if model:
+                    self.job["model"] = model
 
     def _download_progress(self, update):
         if not self.job or self.job["state"] != "running":
@@ -153,7 +182,9 @@ class FileDubbingJobs:
         self.job["downloads"][resource] = update
         if resource in ("gemma", "plamo") and update.get("total"):
             model = "PLaMo 2B" if resource == "plamo" else "Gemma"
-            self._translation_note(f"{model}のモデルを取得しています（{update['downloaded'] / update['total']:.0%}）")
+            display_model = "PLaMo 2B" if resource == "plamo" else "Gemma 4 E4B"
+            self._translation_note(f"{model}のモデルを取得しています（{update['downloaded'] / update['total']:.0%}）",
+                                   model=display_model)
         # Model preparation runs alongside analysis and translation. Its events
         # belong in the resource rows and must not replace the active pipeline.
         if resource != "youtube":

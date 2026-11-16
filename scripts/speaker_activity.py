@@ -32,7 +32,7 @@ def main():
 
     directory = snapshot_download(MODEL_REPO, revision=MODEL_REVISION, cache_dir=request["cache"],
                                   allow_patterns=list(MODEL_FILES), local_files_only=not request.get("download"))
-    device = "mps" if torch.backends.mps.is_available() else "cpu"
+    device = "cuda" if torch.cuda.is_available() else "mps" if torch.backends.mps.is_available() else "cpu"
     processor = AutoProcessor.from_pretrained(directory)
     model = Nemotron3DiarizationForAudioFrameClassification.from_pretrained(directory).to(device).eval()
     audio, rate = soundfile.read(request["audio"], dtype="float32", always_2d=False)

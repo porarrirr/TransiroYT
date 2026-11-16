@@ -56,8 +56,12 @@ async def download_model(settings, resource, callback):
 
 def fetch(resource, cache, progress_path):
     rate = DownloadRate()
-    if resource == "separation_model":
-        from .vocal_separation import MODEL_FILE, fetch_model
+    if resource == "separation_model" or (resource == "speech_check_model" and sys.platform == "win32"):
+        if resource == "separation_model":
+            from .vocal_separation import MODEL_FILE, fetch_model
+        else:
+            from .whisper_torch_model import fetch_model
+            MODEL_FILE = "large-v3-turbo.pt"
 
         last = 0.0
 

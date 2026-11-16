@@ -1,5 +1,5 @@
 import json
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import httpx
 import pytest
@@ -18,7 +18,8 @@ from transiroyt.task_routing import (
 )
 
 
-async def test_native_plamo_request_and_context(tmp_path, monkeypatch):
+@pytest.mark.parametrize(('language', 'source', 'tag'), [('en', 'Hello.', 'en'), ('fr', 'Bonjour.', 'fr'), ('zh-CN', '你好。', 'zh')])
+async def test_native_plamo_request_and_context(tmp_path, monkeypatch, language, source, tag):
     router = TaskRouter(Settings(data=tmp_path), TaskRoutingConfig(enabled=True, translation=TaskRoute(chain=['plamo']), shortening=TaskRoute(chain=[])))
     router.plamo.start = AsyncMock()
     router.plamo.endpoint = 'http://local.test'
@@ -37,10 +38,11 @@ async def test_native_plamo_request_and_context(tmp_path, monkeypatch):
 
     monkeypatch.setattr('transiroyt.plamo_translation.httpx.AsyncClient', lambda **kw: original(transport=httpx.MockTransport(handle)))
     translator = TaskDubbingTranslator(router, title='Veritasium', mora_per_second=6)
-    items = [TranslationItem(0, 'Hello.', None, 3), TranslationItem(1, 'Hi.', None, 3)]
-    assert await translator.translate_batch('en', items, [(None, 'Before')], [(None, 'After')]) == {0: 'こんにちは。', 1: 'こんにちは。'}
+    items = [TranslationItem(0, source, None, 3), TranslationItem(1, 'Hi.', None, 3)]
+    assert await translator.translate_batch(language, items, [(None, 'Before')], [(None, 'After')]) == {0: 'こんにちは。', 1: 'こんにちは。'}
     assert '<|plamo:tag|>context<|plamo:msg|>Before\nHi.\nAfter' in requests[0]
-    assert '<|plamo:tag|>context<|plamo:msg|>Before\nHello.\nAfter' in requests[1]
+    assert f'<|plamo:tag|>context<|plamo:msg|>Before\n{source}\nAfter' in requests[1]
+    assert f'<|plamo:tag|>input<|plamo:key|>lang<|plamo:val|>{tag}<|plamo:msg|>{source}' in requests[0]
     assert requests[0].endswith('<|plamo:val|>polite<|plamo:msg|>')
     assert PLAMO.identity in str(router.config.identity('translation'))
     await router.close()
@@ -72,30 +74,31 @@ def test_default_translation_and_task_restrictions(tmp_path):
 
 
 @pytest.mark.parametrize('enabled', [False, True])
-async def test_plamo_and_sarashina_translate_only_english_sources(tmp_path, enabled):
+async def test_only_sarashina_skips_non_english_sources(tmp_path, enabled):
     config = TaskRoutingConfig(enabled=enabled, engines=Engines(sarashina=True),
                                translation=TaskRoute(chain=['plamo', 'sarashina', 'gemma']))
     assert [p for p in config.translation_chain('en-US') if p in ('plamo', 'sarashina')] == ['plamo', 'sarashina']
-    assert 'plamo' not in config.translation_chain('fr') and 'sarashina' not in config.translation_chain('fr')
+    assert 'plamo' in config.translation_chain('fr') and 'sarashina' not in config.translation_chain('fr')
     router = TaskRouter(Settings(data=tmp_path), config)
-    router.plamo.translate = AsyncMock(side_effect=AssertionError('PLaMo must not translate French'))
+    router.plamo.translate = AsyncMock(return_value='こんにちは。')
     translator = TaskDubbingTranslator(router, title=None, mora_per_second=6)
-    translator._request_from = AsyncMock(return_value={0: 'こんにちは。'})
     assert await translator._request('fr', [TranslationItem(0, 'Bonjour.', None, 3)], [], []) == {0: 'こんにちは。'}
-    assert [call.args[0] for call in translator._request_from.call_args_list] == ['gemma']
+    router.plamo.translate.assert_awaited_once_with('Bonjour.', '', 'plain', 'fr')
 
 
-async def test_english_only_chain_rejects_other_languages(tmp_path, monkeypatch):
+async def test_sarashina_only_chain_rejects_other_languages(tmp_path, monkeypatch):
     from transiroyt.errors import FileDubbingError
     from transiroyt.file_jobs import FileDubbingJobs
     from transiroyt.task_routing import save_routes
 
-    config = TaskRoutingConfig(enabled=True, translation=TaskRoute(chain=['plamo']))
+    config = TaskRoutingConfig(enabled=True, translation=TaskRoute(chain=['sarashina']))
     translator = TaskDubbingTranslator(TaskRouter(Settings(data=tmp_path), config), title=None, mora_per_second=6)
     with pytest.raises(RuntimeError, match='英語の原文だけ'):
         await translator._request('de', [TranslationItem(0, 'Hallo.', None, 3)], [], [])
     save_routes(tmp_path, config)
     monkeypatch.setattr('transiroyt.file_jobs.check_consumer_runtime', lambda settings: None)
+    monkeypatch.setattr('transiroyt.sarashina_translation.load_settings',
+                        lambda data: Mock(public=lambda: {'has_key': True}))
     jobs = FileDubbingJobs(Settings(data=tmp_path))
     options = FileDubbingOptions(tmp_path / 'video.mp4', tmp_path / 'source.srt', tmp_path / 'out.mp4', source_language='de')
     with pytest.raises(FileDubbingError, match='英語の原文だけ'):
@@ -121,3 +124,17 @@ async def test_english_format_markers_do_not_reach_model(tmp_path, monkeypatch):
     await model.translate('คำ\u200bไทย', '', 'plain', 'th')
     assert 'คำ\u200bไทย' in prompts[1]
     await model.close()
+
+
+async def test_plamo_only_job_accepts_non_english_source(tmp_path, monkeypatch):
+    from transiroyt.file_jobs import FileDubbingJobs
+    from transiroyt.task_routing import save_routes
+
+    save_routes(tmp_path, TaskRoutingConfig(enabled=True, translation=TaskRoute(chain=['plamo'])))
+    monkeypatch.setattr('transiroyt.file_jobs.check_consumer_runtime', lambda settings: None)
+    jobs = FileDubbingJobs(Settings(data=tmp_path), dubber_factory=lambda *_: Mock())
+    jobs._run = AsyncMock()
+    options = FileDubbingOptions(tmp_path / 'video.mp4', tmp_path / 'source.srt', tmp_path / 'out.mp4', source_language='de')
+    assert jobs.start(options)['state'] == 'running'
+    await jobs.task
+    jobs._run.assert_awaited_once()

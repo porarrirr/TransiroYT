@@ -163,10 +163,13 @@ async def video_output_args(video: Path) -> list[str]:
     codec, pixels = stream.get("codec_name"), stream.get("pix_fmt")
     if codec == "h264" and pixels in {"yuv420p", "yuvj420p"}:
         return ["-c:v", "copy", "-tag:v", "avc1"]
-    if codec == "hevc" and pixels in {"yuv420p", "yuv420p10le"}:
+    if sys.platform != "win32" and codec == "hevc" and pixels in {"yuv420p", "yuv420p10le"}:
         return ["-c:v", "copy", "-tag:v", "hvc1"]
     # MP4 alone does not imply QuickTime compatibility (notably AV1/VP9).
     # Pad odd dimensions by at most one pixel for 4:2:0 encoding.
+    if sys.platform == "win32":
+        return ["-c:v", "h264_mf", "-b:v", "8M", "-pix_fmt", "nv12",
+                "-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2", "-tag:v", "avc1"]
     return ["-c:v", "h264_videotoolbox", "-allow_sw", "1", "-q:v", "65", "-pix_fmt", "yuv420p",
             "-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2", "-tag:v", "avc1"]
 

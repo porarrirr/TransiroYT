@@ -93,3 +93,30 @@ private final class QueueProtocol: URLProtocol, @unchecked Sendable {
     await store.refresh()
     #expect(posts == 4 && store.dubbingQueue.isEmpty)
 }
+
+@MainActor @Test func dubbingQueueReorderRemoveAndClear() {
+    let store = BackendStore()
+    let base = FileDubbingRequest(output: "out.mp4", originalVolume: 0, dubVolume: 1, allowDownload: true, overwrite: false)
+    store.enqueueDubbing(base, title: "A")
+    store.enqueueDubbing(base, title: "B")
+    store.enqueueDubbing(base, title: "C")
+    #expect(store.dubbingQueue.map(\.title) == ["A", "B", "C"])
+
+    // Out-of-bounds moves do nothing.
+    store.moveQueuedDubbing(from: 0, direction: -1)
+    store.moveQueuedDubbing(from: 2, direction: 1)
+    #expect(store.dubbingQueue.map(\.title) == ["A", "B", "C"])
+
+    store.moveQueuedDubbing(from: 2, direction: -1)
+    #expect(store.dubbingQueue.map(\.title) == ["A", "C", "B"])
+
+    store.moveQueuedDubbing(from: 0, direction: 1)
+    #expect(store.dubbingQueue.map(\.title) == ["C", "A", "B"])
+
+    let targetID = store.dubbingQueue[1].id
+    store.removeQueuedDubbing(targetID)
+    #expect(store.dubbingQueue.map(\.title) == ["C", "B"])
+
+    store.clearDubbingQueue()
+    #expect(store.dubbingQueue.isEmpty)
+}

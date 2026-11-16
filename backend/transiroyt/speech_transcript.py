@@ -9,6 +9,7 @@ import json
 import logging
 import platform
 import re
+import sys
 from dataclasses import dataclass, field
 
 from .captions import Cue, clean_text
@@ -18,7 +19,8 @@ from .whisper_transcription import MODEL_IDENTITY as WHISPER_IDENTITY
 
 logger = logging.getLogger(__name__)
 
-SYSTEM_IDENTITY = f"apple-speechtranscriber:macos-{platform.mac_ver()[0]}"
+SYSTEM_IDENTITY = ("whisper-torch-timed-v1" if sys.platform == "win32"
+                   else f"apple-speechtranscriber:macos-{platform.mac_ver()[0]}")
 UNSUPPORTED_LANGUAGE = 3
 # Whisper reads 30 s; the padding on both sides stays inside that.
 WINDOW_SECONDS = 29.0
@@ -79,6 +81,8 @@ class Clause:
 
 async def system_transcript(binary, wav, language: str, *, timeout: float) -> dict:
     """{"locale", "segments": [{"start", "end", "text", "words": [{"start", "end", "word", "confidence"}]}]}."""
+    if sys.platform == "win32":
+        raise SpeechTranscriptionUnsupported("Whisperで字幕を作成します")
     try:
         return json.loads(await run_process(str(binary), str(wav), language, timeout=timeout))
     except ProcessError as exc:
@@ -224,7 +228,7 @@ async def reviewed_transcript(transcriber, recognized, speech, language: str, du
         recognized = await recognized
     except SpeechTranscriptionUnsupported as exc:
         logger.warning("file dubbing: %s Whisper transcribes the speech alone", exc)
-        progress(0.15, "macOS標準の音声認識が対応していない言語のため、Whisperで字幕を作成しています")
+        progress(0.15, "Whisperで字幕を作成しています")
         timed = await transcriber.transcribe_timed(speech, language, timeout=600 + duration)
         return {"language": timed["language"], "source": f"{WHISPER_IDENTITY} (transcribed speech)",
                 "cues": transcribed_cues(timed["segments"])}

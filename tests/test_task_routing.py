@@ -52,7 +52,7 @@ def test_simple_mode_orders_enabled_engines():
     apis = ['api:' + FIRST, 'api:' + SECOND]
     assert config.chain('translation') == ['plamo', *apis, 'google', 'gemma']
     assert config.chain('language') == config.chain('shortening') == [*apis, 'gemma']
-    assert config.translation_chain('ko') == [*apis, 'google', 'gemma']
+    assert config.translation_chain('ko') == ['plamo', *apis, 'google', 'gemma']
     config.presets[0].enabled = False
     assert config.chain('language') == ['api:' + SECOND, 'gemma']
 
@@ -316,3 +316,55 @@ def test_saved_cloud_routes_migrate_without_losing_api_or_disabling_shortening(t
     assert 'pcc' not in path.read_text()
     with pytest.raises(ValidationError):
         TaskRoutingConfig(enabled=True, language=TaskRoute(chain=['pcc']))
+
+
+async def test_task_router_notifies_active_and_fallback_models(tmp_path):
+    events = []
+    config = TaskRoutingConfig(enabled=True, presets=presets(),
+                               language=TaskRoute(chain=['api:' + FIRST, 'gemma']),
+                               translation=TaskRoute(chain=['plamo', 'gemma']))
+    router = TaskRouter(Settings(data=tmp_path), config, on_model=lambda task, model: events.append((task, model)))
+    router.apis['api:' + FIRST].complete = AsyncMock(side_effect=RuntimeError('boom'))
+    router.local.complete = AsyncMock(return_value='{"language":"en"}')
+    assert json.loads(await RoutedText(router, 'language').complete([{'text': 'Hello'}])) == {'language': 'en'}
+    assert events == [('language', '無料枠1 (first)'), ('language', 'Gemma 4 E4B')]
+
+    events.clear()
+    translator = TaskDubbingTranslator(router, title=None, mora_per_second=6)
+    translator._request_from = AsyncMock(side_effect=[RuntimeError('plamo failed'), {0: 'こんにちは。'}])
+    assert await translator._request('en', [TranslationItem(0, 'Hello', None, 3)], [], []) == {0: 'こんにちは。'}
+    assert events == [('translation', 'PLaMo 2B'), ('translation', 'Gemma 4 E4B')]
+
+
+async def test_file_dubber_supports_three_arg_and_model_progress(tmp_path):
+    from pathlib import Path
+
+    from transiroyt.dubbing_options import FileDubbingOptions
+    from transiroyt.session_models import Segment
+
+    config = TaskRoutingConfig(enabled=True, translation=TaskRoute(chain=['plamo', 'gemma']),
+                               shortening=TaskRoute(chain=[]))
+    save_routes(tmp_path, config)
+    video = Path(tmp_path / 'v.mp4')
+    video.write_bytes(b'video')
+    srt = Path(tmp_path / 's.srt')
+    srt.write_text('1\n00:00:00,000 --> 00:00:01,000\nHello\n')
+
+    # Legacy 3-arg progress callback stays compatible.
+    legacy = []
+    dubber_legacy = FileDubber(Settings(data=tmp_path), FileDubbingOptions(video, srt, tmp_path / 'o.mp4'),
+                               progress=lambda stage, fraction, message: legacy.append((stage, fraction, message)))
+    dubber_legacy.progress('translation', 0.5, 'half', model='PLaMo 2B')
+    assert legacy == [('translation', 0.5, 'half')]
+
+    # Keyword model progress tracks initial engine and live fallback.
+    seen = []
+    dubber = FileDubber(Settings(data=tmp_path), FileDubbingOptions(video, srt, tmp_path / 'o.mp4'),
+                        progress=lambda stage, fraction, message, model=None: seen.append((stage, fraction, message, model)))
+    dubber._translator(None)._request_from = AsyncMock(side_effect=[RuntimeError('plamo unavailable'), {0: 'こんにちは。'}])
+    seg = Segment(0, 0.0, 2.0, 'Hello')
+    await dubber._translate(None, [seg], [None], 'en', tmp_path)
+    assert seg.text == 'こんにちは。'
+    assert seen[0][3] == 'PLaMo 2B'
+    assert any(m == 'Gemma 4 E4B' for _, _, _, m in seen)
+    assert seen[-1][1] == 1.0 and seen[-1][3] == 'PLaMo 2B · Gemma 4 E4B'

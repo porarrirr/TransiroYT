@@ -43,9 +43,12 @@ def main():
         import torch
         from indextts.infer_v2_5 import IndexTTS2
 
+        device = os.environ.get("INDEXTTS_DEVICE")
+        if not device and sys.platform == "win32":
+            device = "cuda" if torch.cuda.is_available() else "cpu"
         model = IndexTTS2(cfg_path="checkpoints/config.yaml", model_dir="checkpoints",
                           use_bf16=False, use_qwen_emo=False,
-                          device=os.environ.get("INDEXTTS_DEVICE") or None)
+                          device=device)
     except Exception as exc:  # Report the failure; the parent reads the log for the traceback.
         traceback.print_exc(file=sys.stderr)
         _reply({"ok": False, "error": f"{type(exc).__name__}: {exc}"})

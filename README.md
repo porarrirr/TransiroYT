@@ -35,11 +35,14 @@ YouTubeでは元言語の字幕（手動・自動）を使います。ライブ�
 
 ## 必要環境
 
-Apple Silicon、macOS 27以降が必要です。翻訳はこのMacのPLaMo（英語→日本語）・Gemma、または設定したAPIで処理します。モデル取得・YouTube取得・外部API利用にはネットワークを使用します。Python・FFmpeg・Node・llama.cppと必要なライブラリはアプリに同梱しており、Homebrew・uv・Xcodeなどを利用者がインストールする必要はありません。初回はCore ML音声モデル約2 GB、Whisper約1.6 GB、話者判定・音源分離、参照音声用のIndexTTS-2.5約7.3 GB、PLaMo約1.81 GB、Gemma 4 E4B約7.1 GBを自動取得します（合計約21 GB）。取得済みモデルはアプリの更新後も再利用し、通常のキャッシュ削除では削除しません。動画の作業領域を含め35 GB以上の空きを用意してください。モデルの利用条件はアプリと各配布元で確認してください。
+Apple Silicon、macOS 27以降が必要です。翻訳はこのMacのPLaMo・Gemma、または設定したAPIで処理します。モデル取得・YouTube取得・外部API利用にはネットワークを使用します。Python・FFmpeg・Node・llama.cppと必要なライブラリはアプリに同梱しており、Homebrew・uv・Xcodeなどを利用者がインストールする必要はありません。初回はCore ML音声モデル約2 GB、Whisper約1.6 GB、話者判定・音源分離、参照音声用のIndexTTS-2.5約7.3 GB、PLaMo約1.81 GB、Gemma 4 E4B約7.1 GBを自動取得します（合計約21 GB）。取得済みモデルはアプリの更新後も再利用し、通常のキャッシュ削除では削除しません。動画の作業領域を含め35 GB以上の空きを用意してください。モデルの利用条件はアプリと各配布元で確認してください。
 
 APIキーはmacOSのキーチェーンに保存し、設定JSONやリポジトリには含めません。CLIの使い方は[ガイド](guide/cli.html)を参照してください。
 
 ## 開発
+
+このソースには、配布済みMac v0.5.2以降のキュー表示・処理中モデルの表示・PLaMoの多言語対応を含みます。上のダウンロードリンクは配布済みv0.5.2です。
+Windows版のソースも含みますが、Windows実機で未検証の[開発プレビュー](docs/windows.md)です。Windows用の配布アプリは公開していません。
 
 iPhone／iPadをMacの音声生成ワーカーとして使う[TransiroYT Mobile](apple/Mobile/README.md)のソースも含みます。
 Mac v0.5.2との連携に対応しています。iOS版はXcodeでビルドして実機へ導入します。

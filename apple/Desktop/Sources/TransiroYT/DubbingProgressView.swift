@@ -22,6 +22,12 @@ struct DubbingProgressView: View {
         if job.stage == "model_download" || job.stage == "mix" { return nil }
         return job.fraction
     }
+    private var activeModel: String? {
+        if current == 3, let synthesis = job.activities?["synthesis"] {
+            return synthesis.model ?? job.model
+        }
+        return job.activities?[job.stage]?.model ?? job.model
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 30) {
@@ -74,7 +80,12 @@ struct DubbingProgressView: View {
                         .font(.system(size: 12, weight: .medium, design: .monospaced)).foregroundStyle(.secondary)
                     Text(stages[current].0).font(.system(size: 28, weight: .semibold)).tracking(-1)
                 }
-                Text(current == 3 ? "音声生成の進捗" : "現在の工程の進捗").font(.caption).foregroundStyle(.secondary)
+                HStack(spacing: 8) {
+                    Text(current == 3 ? "音声生成の進捗" : "現在の工程の進捗").font(.caption).foregroundStyle(.secondary)
+                    if let activeModel, !activeModel.isEmpty {
+                        modelBadge(activeModel)
+                    }
+                }
                 HStack(alignment: .firstTextBaseline, spacing: 4) {
                     if let progress {
                         Text("\(Int(progress * 100))").font(.system(size: 76, weight: .ultraLight, design: .rounded))
@@ -126,8 +137,11 @@ struct DubbingProgressView: View {
                 ForEach([("speakers", "話者の判定"), ("reference_conversion", "参照音声の調整"), ("translation", "翻訳"), ("synthesis", "音声生成")], id: \.0) { stage, title in
                     let activity = job.activities?[stage]
                     VStack(alignment: .leading, spacing: 6) {
-                        HStack {
+                        HStack(spacing: 8) {
                             Text(title).font(.headline)
+                            if let model = activity?.model, !model.isEmpty {
+                                modelBadge(model)
+                            }
                             Spacer()
                             if let activity {
                                 Text(activity.fraction >= 1 ? "完了" : activity.fraction.formatted(.percent.precision(.fractionLength(0))))
@@ -151,6 +165,18 @@ struct DubbingProgressView: View {
                 }
             }.padding(8)
         }
+    }
+
+    private func modelBadge(_ model: String) -> some View {
+        Label(model, systemImage: "cpu")
+            .font(.system(size: 11, weight: .medium))
+            .foregroundStyle(.secondary)
+            .lineLimit(1)
+            .truncationMode(.tail)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 3)
+            .background(Color.primary.opacity(0.06), in: Capsule())
+            .overlay(Capsule().strokeBorder(Color.primary.opacity(0.1)))
     }
 
     @ViewBuilder private var workerProgress: some View {
@@ -191,7 +217,7 @@ struct DubbingProgressView: View {
                 ForEach(downloads.sorted(by: { $0.key < $1.key }), id: \.key) { key, download in
                     HStack(spacing: 16) {
                         Image(systemName: ["complete", "ready"].contains(download.state) ? "checkmark" : "arrow.down").font(.system(size: 10)).foregroundStyle(.secondary).frame(width: 16)
-                        Text(["coreml": "Core ML音声モデル", "gemma": "Gemmaローカル代替モデル", "plamo": "PLaMo 2B翻訳モデル", "speaker_model": "話者照合モデル", "diarization_model": "話者区間モデル（Nemotron）", "separation_model": "音源分離モデル", "speech_check_model": "音声確認モデル", "indextts_model": "参照音声モデル（IndexTTS-2.5）", "youtube": "動画・字幕"][key] ?? key)
+                        Text(["coreml": "音声生成モデル（Irodori-TTS Core ML）", "gemma": "翻訳・言語モデル（Gemma 4 E4B）", "plamo": "翻訳モデル（PLaMo 2B）", "speaker_model": "話者照合モデル（ECAPA）", "diarization_model": "話者区間モデル（Nemotron）", "separation_model": "音源分離モデル（Kim Mel-Band RoFormer）", "speech_check_model": "音声確認モデル（Whisper large-v3-turbo）", "indextts_model": "参照音声モデル（IndexTTS-2.5）", "youtube": "動画・字幕"][key] ?? key)
                             .font(.system(size: 12)).foregroundStyle(.secondary)
                         Spacer()
                         if download.state != "downloading" {

@@ -26,10 +26,11 @@ TASKS = ('language', 'translation', 'shortening')
 ENGINES = ('plamo', 'gemma', 'sarashina', 'google', 'bing')
 EXTERNAL = ('google', 'bing', 'sarashina')
 TRANSLATION_ONLY = ('plamo', *EXTERNAL)
-# PLaMo was adopted from English→Japanese measurements only; Sarashina's API is English→Japanese.
-ENGLISH_ONLY = ('plamo', 'sarashina')
+# Sarashina's API is English→Japanese.
+ENGLISH_ONLY = ('sarashina',)
 LABELS = {'plamo': 'PLaMo 2B', 'gemma': 'Gemma', 'sarashina': 'Sarashina翻訳',
           'google': 'Google翻訳', 'bing': 'Bing翻訳'}
+MODEL_LABELS = {**LABELS, 'gemma': 'Gemma 4 E4B'}
 
 
 def is_english(language):
@@ -223,6 +224,7 @@ class RoutedText:
     async def complete(self, content, **options):
         chain = self.router.config.chain(self.task)
         for number, provider in enumerate(chain):
+            self.router.notify_model(self.task, provider)
             try:
                 return await self.router.client(provider).complete(content, **options)
             except RuntimeError as exc:
@@ -235,12 +237,18 @@ class RoutedText:
 
 
 class TaskRouter:
-    def __init__(self, settings, config, *, allow_download=False, download_progress=None):
+    def __init__(self, settings, config, *, allow_download=False, download_progress=None, on_model=None):
         self.settings, self.config = settings, config
+        self.on_model = on_model
         self.local = GemmaAudio(settings, allow_download=allow_download, download_progress=download_progress)
         self.plamo = PlamoTranslationModel(settings, allow_download=allow_download, download_progress=download_progress)
         self.apis = {f'api:{preset.id}': CustomTextAPI(preset) for preset in config.presets}
         self.names = {f'api:{preset.id}': preset.name for preset in config.presets}
+        self.models = {
+            f'api:{preset.id}': (f'{preset.name} ({preset.model})'
+                                 if preset.model and preset.model not in preset.name else preset.name)
+            for preset in config.presets
+        }
         sarashina = load_sarashina(settings.data)
         self.sarashina_key = sarashina.api_key.get_secret_value() if sarashina.api_key else ''
         self.sarashina_requests = APIRequests()
@@ -250,6 +258,13 @@ class TaskRouter:
 
     def label(self, provider):
         return self.names.get(provider) or LABELS[provider]
+
+    def model_label(self, provider):
+        return self.models.get(provider) or MODEL_LABELS[provider]
+
+    def notify_model(self, task, provider):
+        if self.on_model:
+            self.on_model(task, self.model_label(provider))
 
     def describe(self, chain):
         first, *rest = [self.label(p) for p in chain]
@@ -300,7 +315,7 @@ class TaskDubbingTranslator(GemmaDubbingTranslator):
         chain = self.router.config.translation_chain(language)
         if not chain:
             raise RuntimeError(f'原文の言語（{language}）に使える翻訳先がありません。'
-                               'PLaMo・Sarashinaは英語の原文だけに使います。')
+                               'Sarashinaは英語の原文だけに使います。')
         result, error = {}, None
         for number, provider in enumerate(chain):
             missing = [item for item in items if item.key not in result]
@@ -309,6 +324,7 @@ class TaskDubbingTranslator(GemmaDubbingTranslator):
             if number:
                 self.router.log_next('translation', chain[number - 1], provider,
                                      error or f'{len(missing)} lines unanswered')
+            self.router.notify_model('translation', provider)
             try:
                 result.update(await self._request_from(provider, language, missing, before, after, note))
                 error = None

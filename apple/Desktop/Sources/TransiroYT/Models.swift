@@ -88,12 +88,14 @@ struct FileDubbingJob: Decodable, Sendable, Equatable {
         let fraction: Double
         let message: String
         let updatedAt: Double
+        var model: String? = nil
     }
     let id: String
     let state: String
     let stage: String
     let fraction: Double
     let message: String
+    var model: String? = nil
     let video: String
     let subtitles: String
     let output: String

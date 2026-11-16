@@ -17,9 +17,11 @@ from __future__ import annotations
 import array
 import asyncio
 import hashlib
+import inspect
 import json
 import logging
 import math
+import sys
 import tempfile
 import time
 import wave
@@ -105,6 +107,10 @@ logger = logging.getLogger(__name__)
 PIPELINE_VERSION = "file-dubbing-v1"
 # The reference conversion changed every reference: never reuse takes made from the old one.
 SYNTHESIS_VERSION = "coreml-mf-verified-v4-reference-conversion"
+if sys.platform == "win32":
+    from .torch_tts import TTS_IDENTITY
+    from .torch_tts import TorchTTS as CoreMLTTS
+    SYNTHESIS_VERSION = "torch-mf-verified-v1-reference-conversion"
 DIARIZATION_VERSION = "turns-vocals-nemotron-ecapa-v9-caption-speaker-boundaries"
 TRANSCRIPT_VERSION = "apple-whisper-review-v2"
 SPEAKER_IDENTITY = f"{ACTIVITY_MODEL_REPO}@{ACTIVITY_MODEL_REVISION}+speechbrain/spkrec-ecapa-voxceleb"
@@ -252,12 +258,16 @@ class FileDubber:
         self.mobile = mobile
         self.settings, self.options = settings, options
         self._progress = progress or (lambda *_: None)
+        params = inspect.signature(self._progress).parameters.values()
+        self._progress_takes_model = any(
+            p.name == "model" or p.kind == inspect.Parameter.VAR_KEYWORD for p in params
+        )
         self.gemma = gemma
         from .task_routing import TaskRouter, load_routes
         # Injected text models (tests) replace the routed engines.
         self.task_router = None if gemma or translator else TaskRouter(
             settings, load_routes(settings.data), allow_download=options.allow_download,
-            download_progress=download_progress)
+            download_progress=download_progress, on_model=self._on_router_model)
         self.text_identity = (self.task_router.text('language').model.identity if self.task_router
                               else "local-text-v1")
         self.embeddings = embeddings
@@ -281,6 +291,12 @@ class FileDubber:
         self._translation_checks = {}
         # Started during the reference checks; synthesis takes it over (_EarlyTranslation).
         self._translation = None
+        self._translation_active = False
+        self._translation_done = 0
+        self._translation_total = 0
+        self._translation_model = None
+        self._used_translation_models = []
+        self._language_model = None
         self._duration = None
         self._separated = None
         self._picture = None
@@ -294,8 +310,34 @@ class FileDubber:
         # same programme under another name must reuse the same translations.
         return self.options.title
 
-    def progress(self, stage: str, fraction: float, message: str = ""):
-        self._progress(stage, max(0.0, min(1.0, fraction)), message)
+    def progress(self, stage: str, fraction: float, message: str = "", *, model: str | None = None):
+        if self._progress_takes_model and model is not None:
+            self._progress(stage, max(0.0, min(1.0, fraction)), message, model=model)
+        else:
+            self._progress(stage, max(0.0, min(1.0, fraction)), message)
+
+    def _on_router_model(self, task: str, model: str):
+        if task == "language":
+            if model != self._language_model:
+                self._language_model = model
+                self.progress("prepare", 0.6, f"{model}で字幕の言語を判定しています", model=model)
+        elif task in ("translation", "shortening") and self._translation_active:
+            if model not in self._used_translation_models:
+                self._used_translation_models.append(model)
+            if model != self._translation_model:
+                self._translation_model = model
+                done, total = self._translation_done, self._translation_total
+                fraction = done / total if total else 0.0
+                verb = "短縮・翻訳" if task == "shortening" else "翻訳"
+                self.progress("translation", fraction, f"{model}で字幕を{verb}しています（{done}/{total}区間完了）", model=model)
+
+    def _synthesis_model_label(self, *, verifying: bool) -> str:
+        base = "Irodori-TTS (PyTorch)" if sys.platform == "win32" else "Irodori-TTS (Core ML)"
+        if self.mobile and hasattr(self.mobile, "public") and any(
+            d.get("online") for d in self.mobile.public().get("devices", [])
+        ):
+            base = f"{base} + モバイル"
+        return f"{base} · Whisper" if verifying else base
 
     async def _work_directory(self, subtitles_digest: str) -> Path:
         video_digest = await asyncio.to_thread(_digest_file, self.options.video)
@@ -305,6 +347,12 @@ class FileDubber:
         base.mkdir(parents=True, exist_ok=True)
         index = base / ("input-" + hashlib.sha256(identity.encode()).hexdigest()[:24])
         if index.is_dir():
+            return index
+
+        if sys.platform == "win32":
+            # Ordinary Windows accounts cannot create directory symlinks.
+            # Use the exact-input cache directly rather than requiring Developer Mode.
+            index.mkdir(exist_ok=True)
             return index
 
         def link(path, target):
@@ -392,13 +440,14 @@ class FileDubber:
                         if hasattr(self.transcriber, "start"):
                             preparations.append(self.transcriber.start())
                     if self._separated is None:
-                        self.progress("prepare", 0.2, "声と背景音を分離しています")
+                        self.progress("prepare", 0.2, "Kim Mel-Band RoFormerで声と背景音を分離しています",
+                                      model="Kim Mel-Band RoFormer")
                         self._separated = await separator.separate(options.video, work / "separation")
                     vocals, background = self._separated
                     # Speaker analysis and references use the separated speech: the
                     # TTS copies background music and noise from its reference.
                     analysis_path, speech_path = work / "vocals16k.wav", work / "vocals48k.wav"
-                    self.progress("prepare", 0.5, "分離した声を準備しています")
+                    self.progress("prepare", 0.5, "分離した声を準備しています", model="")
                     await extract_audio(vocals, analysis_path, ANALYSIS_RATE)
                     await extract_audio(vocals, speech_path, SAMPLE_RATE)
                     analysis = AnalysisAudio(analysis_path)
@@ -413,7 +462,10 @@ class FileDubber:
                                 and LANGUAGE_CODE.fullmatch(str(saved.get("language", "")))):
                             language = saved["language"]
                         else:
-                            self.progress("prepare", 0.6, "字幕の言語を判定しています")
+                            chain = self.task_router.config.chain("language") if self.task_router else []
+                            lang_model = self.task_router.model_label(chain[0]) if chain else "Gemma 4 E4B"
+                            self._language_model = lang_model
+                            self.progress("prepare", 0.6, f"{lang_model}で字幕の言語を判定しています", model=lang_model)
                             language = await detect_language(self.task_router.text('language') if self.task_router else gemma, cues)
                             _write_json(language_cache, {"model": self.text_identity, "version": "subtitle-language-v3",
                                                          "language": language})
@@ -456,8 +508,13 @@ class FileDubber:
             await extract_audio(options.video, soundtrack, ANALYSIS_RATE)
             language = requested or await self._spoken_language(soundtrack, duration)
             system = asyncio.create_task(self.system_transcriber(soundtrack, language, timeout=600 + duration))
-        self.progress("prepare", 0.05, "声と背景音を分離しています" if system is None
-                      else "声と背景音を分離しながら、macOS標準の音声認識で字幕を作成しています")
+        prepare_model = ("Kim Mel-Band RoFormer" if system is None
+                         else ("Kim Mel-Band RoFormer · Whisper large-v3-turbo" if sys.platform == "win32"
+                               else "Kim Mel-Band RoFormer · macOS音声認識"))
+        self.progress("prepare", 0.05, "Kim Mel-Band RoFormerで声と背景音を分離しています" if system is None
+                      else ("声と背景音を分離して、Whisperで字幕を作成しています" if sys.platform == "win32"
+                            else "声と背景音を分離しながら、macOS標準の音声認識で字幕を作成しています"),
+                      model=prepare_model)
         try:
             self._separated = await separator.separate(options.video, directory / "separation")
             speech = directory / "vocals16k.wav"
@@ -480,15 +537,16 @@ class FileDubber:
         return requested or transcript["language"]
 
     async def _spoken_language(self, soundtrack: Path, duration: float) -> str:
-        self.progress("prepare", 0.02, "話されている言語を判定しています")
+        self.progress("prepare", 0.02, "Whisperで話されている言語を判定しています", model="Whisper large-v3-turbo")
         language, probabilities = await self.transcriber.detect_language(soundtrack, language_windows(duration))
         logger.info("file dubbing spoken language=%s probabilities=%s", language, probabilities)
         return language
 
     async def _reviewed_transcript(self, system, speech: Path, language: str, duration: float) -> dict:
         try:
-            transcript = await reviewed_transcript(self.transcriber, system, speech, language, duration,
-                                                   lambda fraction, message: self.progress("prepare", fraction, message))
+            transcript = await reviewed_transcript(
+                self.transcriber, system, speech, language, duration,
+                lambda fraction, message: self.progress("prepare", fraction, message, model="Whisper large-v3-turbo"))
         except (ProcessError, OSError) as exc:
             raise FileDubbingError(f"macOS標準の音声認識で字幕を作成できませんでした: {str(exc).strip()[-300:]}") from exc
         return {**transcript, "cues": [_cue_dict(cue) for cue in transcript["cues"]]}
@@ -543,7 +601,8 @@ class FileDubber:
                 raise FileDubbingError(
                     "参照音声モデル（IndexTTS-2.5）を取得できません。"
                     "モデルのダウンロードを許可して再試行してください。")
-            self.progress("reference_conversion", 0.0, "参照音声モデル（IndexTTS-2.5）を取得しています")
+            self.progress("reference_conversion", 0.0, "参照音声モデル（IndexTTS-2.5）を取得しています",
+                          model="IndexTTS-2.5")
             from .model_downloads import download_model
 
             await download_model(self.settings, "indextts_model", self.download_progress)
@@ -555,7 +614,8 @@ class FileDubber:
         total = len(references)
         for number, (speaker, reference) in enumerate(references.items()):
             self.progress("reference_conversion", number / total,
-                          f"参照音声を作り直しています（{number + 1}/{total}）")
+                          f"IndexTTS-2.5で参照音声を作り直しています（{number + 1}/{total}）",
+                          model="IndexTTS-2.5")
             target = cache / f"{REFERENCE_CONVERSION_VERSION}-{reference_ids[speaker]}.wav"
             cached = self._cached_conversion(target)
             if cached is not None:
@@ -578,7 +638,7 @@ class FileDubber:
         # Every conversion is done: free IndexTTS's MPS memory before synthesis
         # loads Irodori (C782A726 kept ~25 GiB of it through synthesis).
         await self._close_reference_converter()
-        self.progress("reference_conversion", 1.0, "参照音声を用意しました")
+        self.progress("reference_conversion", 1.0, "IndexTTS-2.5で参照音声を用意しました", model="IndexTTS-2.5")
         return {speaker: converted.get(speaker, path)
                 for speaker, path in references.items()}, conversions
 
@@ -795,7 +855,7 @@ class FileDubber:
         if not ready:
             raise FileDubbingError("吹き替え音声を1つも生成できませんでした。レポートの各区間のエラーを確認してください。")
         dub_track, speech_gain = work / "dub-track.wav", work / "speech-gain.wav"
-        self.progress("mix", 0.0, "音声を合成しています")
+        self.progress("mix", 0.0, "FFmpegで音声を合成しています", model="FFmpeg")
         place_segments(ready, work, dub_track, media["duration"])
         write_speech_gain(ready, speech_gain, media["duration"], options.original_volume)
         vocals, background = self._separated
@@ -806,7 +866,7 @@ class FileDubber:
         logger.info("file dubbing finished segments=%d ready=%d skipped=%s elapsed=%.0fs", len(segments), len(ready),
                     dict(Counter(segment.skip_reason for segment in segments if segment.state == "skipped")),
                     report["summary"]["elapsed_seconds"])
-        self.progress("done", 1.0, "完了しました")
+        self.progress("done", 1.0, "完了しました", model="")
         return report
 
     async def _speakers(self, gemma, cues, analysis, speech_path, work, *, language=None) -> dict:
@@ -818,15 +878,30 @@ class FileDubber:
                     and result.get("source_language") == language
                     and all(Path(item["path"]).is_file() for item in result["references"].values()
                             if item.get("path"))):
-                self.progress("speakers", 1.0, "話者の判定結果を再利用しました")
+                self.progress("speakers", 1.0, "話者の判定結果を再利用しました", model="Nemotron · ECAPA · Whisper")
                 return result
-        messages = {"speaker_embedding": "声の特徴を分析しています",
-                    "reference_selection": "Whisperで参照音声の候補を検証しています"}
+        diarization_model = "ECAPA" if self.options.speakers else "Nemotron · ECAPA"
+        messages = {
+            "speaker_embedding": (
+                "ECAPAで声の特徴を分析しています" if self.options.speakers
+                else "Nemotron・ECAPAで話者と声の特徴を分析しています"
+            ),
+            "reference_selection": "Whisperで参照音声の候補を検証しています",
+        }
+
+        def speaker_progress(stage, fraction):
+            if stage == "reference_selection":
+                model = (f"{diarization_model} · Whisper" if fraction >= 1.0
+                         else "Whisper large-v3-turbo")
+            else:
+                model = diarization_model
+            self.progress("speakers", fraction, messages.get(stage, ""), model=model)
+
         diarizer = SpeakerDiarizer(
             self.embeddings or EmbeddingWorker(self.settings, allow_download=self.options.allow_download,
                                                download_progress=self.download_progress),
             transcriber=self.transcriber, language=language, speakers=self.options.speakers,
-            progress=lambda stage, fraction: self.progress("speakers", fraction, messages.get(stage, "")))
+            progress=speaker_progress)
         lines = await diarizer.run(cues, analysis, work)
         selected = await self._references_and_translations(gemma, diarizer, lines, analysis, language, work)
         references = {}
@@ -900,10 +975,16 @@ class FileDubber:
                 if on_translated:
                     on_translated(segment)
             return
+        chain = self.task_router.config.translation_chain(language) if self.task_router else []
+        initial_model = self.task_router.model_label(chain[0]) if chain else "Gemma 4 E4B"
         if show_progress:
-            chain = self.task_router.config.translation_chain(language) if self.task_router else []
-            model = self.task_router.describe(chain) if chain else "Gemma"
-            self.progress("translation", 0.0, f"{model}で字幕を翻訳しています（0/{len(pending)}区間完了）")
+            self._translation_active = True
+            self._translation_done = 0
+            self._translation_total = len(pending)
+            self._translation_model = initial_model
+            self._used_translation_models = []
+            self.progress("translation", 0.0, f"{initial_model}で字幕を翻訳しています（0/{len(pending)}区間完了）",
+                          model=initial_model)
         cache_path, checks_path = work / "translations.json", work / "translation-checks.json"
         translator = self._translator(gemma)
         cache = json.loads(cache_path.read_text()) if cache_path.is_file() else {}
@@ -971,19 +1052,26 @@ class FileDubber:
                     on_translated(segment)
             done += len(batch)
             if show_progress:
-                self.progress("translation", done / len(pending), f"字幕の翻訳を処理しました（{done}/{len(pending)}区間）")
+                self._translation_done = done
+                active_model = self._translation_model or initial_model
+                self.progress("translation", done / len(pending),
+                              f"{active_model}で字幕を翻訳しています（{done}/{len(pending)}区間完了）",
+                              model=active_model)
 
         batches = [pending[i:i + BATCH_SIZE] for i in range(0, len(pending), BATCH_SIZE)]
         tasks = [asyncio.create_task(run(batch)) for batch in batches]
         try:
             await asyncio.gather(*tasks)
         finally:
+            if show_progress:
+                self._translation_active = False
             for task in tasks:
                 if not task.done():
                     task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
         if show_progress:
-            self.progress("translation", 1.0, "字幕を翻訳しました")
+            summary_model = " · ".join(self._used_translation_models) if self._used_translation_models else initial_model
+            self.progress("translation", 1.0, f"{summary_model}で字幕を翻訳しました", model=summary_model)
 
     @staticmethod
     def _speech_seconds(segment):
@@ -1097,15 +1185,18 @@ class FileDubber:
                 prefetch = [asyncio.create_task(prefetch_segment(upcoming))
                             for upcoming in pending[number + 1:number + lookahead]]
                 waiting = translated is not None and not translated[segment.index].is_set()
+                synth_model = self._synthesis_model_label(verifying=not waiting)
                 self.progress("synthesis", number / max(1, len(pending)),
                               f"字幕の翻訳結果を待っています（音声処理 {number}/{len(pending)}区間完了）" if waiting else
-                              f"吹き替え音声を生成・検証しています（{number + 1}/{len(pending)}）")
+                              f"Irodori-TTSで吹き替え音声を生成・Whisperで検証しています（{number + 1}/{len(pending)}）",
+                              model=synth_model)
                 if translated is not None:
                     await translated[segment.index].wait()
                 if segment.state != "pending":
                     continue
                 self.progress("synthesis", number / max(1, len(pending)),
-                              f"吹き替え音声を生成・検証しています（{number + 1}/{len(pending)}）")
+                              f"Irodori-TTSで吹き替え音声を生成・Whisperで検証しています（{number + 1}/{len(pending)}）",
+                              model=self._synthesis_model_label(verifying=True))
                 key, task = schedule(segment)
                 try:
                     natural, verification = await task
@@ -1200,7 +1291,8 @@ class FileDubber:
             await asyncio.gather(*tasks.values(), return_exceptions=True)
             if owns:
                 await tts.close()
-        self.progress("synthesis", 1.0, "吹き替え音声を生成しました")
+        self.progress("synthesis", 1.0, "Irodori-TTSで吹き替え音声を生成しました",
+                      model=self._synthesis_model_label(verifying=True))
 
     async def _fit_clip(self, natural: Path, target: Path, frames: int) -> dict:
         """Reuse an exact fitted waveform, never a stale file with equal length."""
@@ -1249,7 +1341,7 @@ class FileDubber:
             tail = trim_generated_tail(raw)
             check = await check_take(self.transcriber, raw, segment.text)
             heard, ratio, coverage = check["heard"], check["ratio"], check["coverage"]
-            attempts.append({"executor": "mobile-coreml" if remote is not None else "mac",
+            attempts.append({"executor": "mobile-coreml" if remote is not None else ("windows" if sys.platform == "win32" else "mac"),
                              **({"attempt": len(attempts) + 1} if getattr(tts, "is_coreml", False) else {"seed": seed}),
                              "transcript": heard[:300], "ratio": round(ratio, 3), "coverage": round(coverage, 3),
                              **({} if heard else {"transcript_error": "no_complete_transcript"})})

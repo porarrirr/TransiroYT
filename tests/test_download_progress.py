@@ -270,3 +270,47 @@ for line in sys.stdin:
         assert reports[-1]["state"] == "ready"
     finally:
         await tts.close()
+
+
+async def test_progress_model_reaches_job_and_activity_status(tmp_path):
+    from transiroyt.config import Settings
+    from transiroyt.dubbing_options import FileDubbingOptions
+    from transiroyt.file_jobs import FileDubbingJobs
+
+    gate = asyncio.Event()
+
+    class Dubber:
+        def __init__(self, options, progress):
+            self.progress = progress
+
+        async def run(self):
+            self.progress("speakers", 0.5, "話者を分析中", model="Nemotron · ECAPA")
+            self.progress("reference_conversion", 0.5, "参照音声を調整中", model="IndexTTS-2.5")
+            self.progress("translation", 0.2, "翻訳中", model="PLaMo 2B")
+            await gate.wait()
+            self.progress("translation", 0.6, "翻訳を継続中")
+            self.progress("mix", 0.0, "音声を合成中", model="FFmpeg")
+            self.progress("done", 1.0, "完了しました", model="")
+            return {"summary": {"segments": 1, "ready": 1, "skipped": 0}, "speakers": {}}
+
+    jobs = FileDubbingJobs(Settings(data=tmp_path), dubber_factory=Dubber)
+    jobs.start(FileDubbingOptions(Path("video"), Path("srt"), tmp_path / "out.mp4"))
+    await asyncio.sleep(0)
+    status = jobs.public()
+    assert status["model"] == "PLaMo 2B"
+    assert status["activities"]["speakers"]["model"] == "Nemotron · ECAPA"
+    assert status["activities"]["reference_conversion"]["model"] == "IndexTTS-2.5"
+    assert status["activities"]["translation"]["model"] == "PLaMo 2B"
+
+    jobs._download_progress({"resource": "gemma", "state": "downloading", "downloaded": 20, "total": 100})
+    status = jobs.public()
+    assert status["model"] == "Gemma 4 E4B"
+    assert status["activities"]["translation"]["model"] == "Gemma 4 E4B"
+
+    gate.set()
+    await jobs.task
+    status = jobs.public()
+    assert status["state"] == "done"
+    assert status["model"] is None
+    assert status["activities"]["translation"]["model"] == "Gemma 4 E4B"
+    assert status["activities"]["mix"]["model"] == "FFmpeg"

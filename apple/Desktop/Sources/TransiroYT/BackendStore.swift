@@ -196,6 +196,20 @@ final class BackendStore: ObservableObject {
         if fileDubbing?.job?.running == true { automaticNextJobID = fileDubbing?.job?.id }
     }
 
+    func removeQueuedDubbing(_ id: UUID) {
+        dubbingQueue.removeAll { $0.id == id }
+    }
+
+    func moveQueuedDubbing(from index: Int, direction: Int) {
+        let target = index + direction
+        guard dubbingQueue.indices.contains(index), dubbingQueue.indices.contains(target), index != target else { return }
+        dubbingQueue.swapAt(index, target)
+    }
+
+    func clearDubbingQueue() {
+        dubbingQueue.removeAll()
+    }
+
     func startNextDubbing() async {
         guard !submittingDubbing, fileDubbing?.job?.running != true,
               canStartFileDubbing, let next = dubbingQueue.first else { return }

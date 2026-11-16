@@ -10,6 +10,7 @@ import io
 import json
 import logging
 import os
+import subprocess
 import sys
 import wave
 from dataclasses import dataclass, field
@@ -153,8 +154,15 @@ class EmbeddingWorker:
         process = await asyncio.create_subprocess_exec(
             str(tts_python(self.settings)), "-B", str(self.settings.root / "scripts" / script),
             stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE, env=env)
-        stdout, stderr = await asyncio.wait_for(process.communicate(json.dumps(request).encode()), 1800)
+            stderr=asyncio.subprocess.PIPE, env=env,
+            creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0)
+        try:
+            stdout, stderr = await asyncio.wait_for(process.communicate(json.dumps(request).encode()), 1800)
+        except BaseException:
+            if process.returncode is None:
+                process.kill()
+            await process.wait()
+            raise
         try:
             response = json.loads(stdout.decode().strip().splitlines()[-1])
         except (ValueError, IndexError):

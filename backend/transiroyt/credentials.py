@@ -1,10 +1,11 @@
-"""Local macOS Keychain credentials; JSON files contain only opaque item IDs."""
+"""OS credential stores; JSON files contain only opaque item IDs."""
 from __future__ import annotations
 
 import ctypes
 import hashlib
 import json
 import os
+import sys
 import threading
 from contextlib import contextmanager
 from functools import wraps
@@ -27,6 +28,11 @@ class CredentialError(RuntimeError):
 
 
 class Keychain:
+    def __new__(cls, data):
+        if sys.platform == "win32":
+            return WindowsCredentials(data)
+        return super().__new__(cls)
+
     def __init__(self, data):
         self.service = 'com.porarri.transiroyt.api.' + hashlib.sha256(str(data.resolve()).encode()).hexdigest()[:24]
         self.cf = ctypes.CDLL('/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation')
@@ -119,7 +125,74 @@ class Keychain:
 def write_private_json(path, payload):
     temporary = path.with_suffix('.tmp')
     fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, 'w') as output:
-        os.fchmod(output.fileno(), 0o600)
+    with os.fdopen(fd, 'w', encoding='utf-8') as output:
+        if sys.platform != "win32":
+            os.fchmod(output.fileno(), 0o600)
         json.dump(payload, output, ensure_ascii=False, indent=2)
     temporary.replace(path)
+
+
+class _WindowsCredential(ctypes.Structure):
+    # CREDENTIALW uses DWORD even on 64-bit Windows; c_ulong is 64-bit on Unix.
+    _fields_ = [
+        ("Flags", ctypes.c_uint32), ("Type", ctypes.c_uint32),
+        ("TargetName", ctypes.c_wchar_p), ("Comment", ctypes.c_wchar_p),
+        ("LastWritten", ctypes.c_uint64), ("CredentialBlobSize", ctypes.c_uint32),
+        ("CredentialBlob", ctypes.POINTER(ctypes.c_ubyte)), ("Persist", ctypes.c_uint32),
+        ("AttributeCount", ctypes.c_uint32), ("Attributes", ctypes.c_void_p),
+        ("TargetAlias", ctypes.c_wchar_p), ("UserName", ctypes.c_wchar_p),
+    ]
+
+
+class WindowsCredentials:
+    """Generic credentials protected by the current Windows user's vault."""
+    def __init__(self, data):
+        self.service = 'com.porarri.transiroyt.api.' + hashlib.sha256(str(data.resolve()).encode()).hexdigest()[:24]
+        self.api = ctypes.WinDLL('Advapi32.dll', use_last_error=True)
+        pointer = ctypes.POINTER(_WindowsCredential)
+        self.api.CredReadW.argtypes = [ctypes.c_wchar_p, ctypes.c_uint32, ctypes.c_uint32,
+                                       ctypes.POINTER(pointer)]
+        self.api.CredReadW.restype = ctypes.c_int
+        self.api.CredWriteW.argtypes = [pointer, ctypes.c_uint32]
+        self.api.CredWriteW.restype = ctypes.c_int
+        self.api.CredDeleteW.argtypes = [ctypes.c_wchar_p, ctypes.c_uint32, ctypes.c_uint32]
+        self.api.CredDeleteW.restype = ctypes.c_int
+        self.api.CredFree.argtypes = [ctypes.c_void_p]
+        self.api.CredFree.restype = None
+
+    def target(self, account):
+        return f'{self.service}/{account}'
+
+    @staticmethod
+    def check(success, *, missing=False):
+        if success:
+            return True
+        error = ctypes.get_last_error()
+        if missing and error == 1168:  # ERROR_NOT_FOUND
+            return False
+        raise CredentialError(f'Windows資格情報マネージャーにアクセスできません（エラー {error}）。')
+
+    def get(self, account):
+        result = ctypes.POINTER(_WindowsCredential)()
+        if not self.check(self.api.CredReadW(self.target(account), 1, 0, ctypes.byref(result)), missing=True):
+            return None
+        try:
+            return ctypes.string_at(result.contents.CredentialBlob,
+                                    result.contents.CredentialBlobSize).decode('utf-8')
+        finally:
+            self.api.CredFree(result)
+
+    def put(self, account, value):
+        encoded = value.encode('utf-8')
+        if len(encoded) > 2560:  # CRED_MAX_CREDENTIAL_BLOB_SIZE
+            raise CredentialError('APIキーがWindows資格情報の保存上限を超えています。')
+        blob = (ctypes.c_ubyte * len(encoded)).from_buffer_copy(encoded)
+        credential = _WindowsCredential(Type=1, TargetName=self.target(account),
+                                        CredentialBlobSize=len(encoded), CredentialBlob=blob,
+                                        Persist=2, UserName='TransiroYT')
+        self.check(self.api.CredWriteW(ctypes.byref(credential), 0))
+        if self.get(account) != value:
+            raise CredentialError('Windows資格情報への保存を確認できません。設定ファイルは変更していません。')
+
+    def delete(self, account):
+        self.check(self.api.CredDeleteW(self.target(account), 1, 0), missing=True)

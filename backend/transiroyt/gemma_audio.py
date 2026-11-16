@@ -8,6 +8,8 @@ import os
 import secrets
 import shutil
 import socket
+import subprocess
+import sys
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -107,7 +109,7 @@ class GemmaOutputLimit(RuntimeError):
 
 def llama_server_binary() -> str:
     if resource_root := os.getenv("TRANSIROYT_RESOURCE_ROOT"):
-        binary = Path(resource_root) / "bin/llama-server"
+        binary = Path(resource_root) / ("bin/llama-server.exe" if sys.platform == "win32" else "bin/llama-server")
         if not binary.is_file() or not os.access(binary, os.X_OK):
             raise GemmaUnavailable("ローカルLLMツールがアプリに含まれていません。アプリを再インストールしてください。")
         return str(binary)
@@ -123,7 +125,7 @@ def llama_server_binary() -> str:
                       if (path := shutil.which(str(Path(prefix) / "llama-server")))), None)
     if not found:
         raise GemmaUnavailable(
-            "llama.cpp（llama-server）が見つかりません。brew install llama.cpp を実行するか、"
+            "llama.cpp（llama-server）が見つかりません。llama.cppを導入するか、"
             "TRANSIROYT_LLAMA_SERVER に実行ファイルを指定してください。")
     return found
 
@@ -225,13 +227,20 @@ class GemmaAudio:
         try:
             self.process = await asyncio.create_subprocess_exec(
                 *self._server_command(binary, model, draft, port),
-                stdin=asyncio.subprocess.DEVNULL, stdout=self.log, stderr=self.log)
+                stdin=asyncio.subprocess.DEVNULL, stdout=self.log, stderr=self.log,
+                creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0)
             # llama-server does not watch its parent. If this Python process dies
             # without close(), the pipe closes, `read` returns and the local server is
             # terminated instead of being orphaned (Irodori workers exit on EOF).
+            watchdog_command = (
+                [sys.executable, "-B", "-c",
+                 "import os,signal,sys; sys.stdin.buffer.read(1); os.kill(int(sys.argv[1]),signal.SIGTERM)",
+                 str(self.process.pid)] if sys.platform == "win32" else
+                ["/bin/sh", "-c", 'read _; kill -TERM "$1" 2>/dev/null', "gemma-watchdog", str(self.process.pid)])
             self.watchdog = await asyncio.create_subprocess_exec(
-                "/bin/sh", "-c", 'read _; kill -TERM "$1" 2>/dev/null', "gemma-watchdog", str(self.process.pid),
-                stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
+                *watchdog_command, stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
+                creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0)
             await self._wait_ready()
         except BaseException as exc:
             await self.close()

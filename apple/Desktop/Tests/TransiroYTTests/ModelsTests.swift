@@ -139,3 +139,22 @@ import Testing
     #expect(entry.uploader == "投稿者")
     #expect(entry.thumbnailUrl == fields["thumbnail_url"] as? String)
 }
+
+@Test func fileDubbingJobAndActivityDecodeOptionalModel() throws {
+    let decoder = JSONDecoder()
+    decoder.keyDecodingStrategy = .convertFromSnakeCase
+    let withoutModel = #"""
+        {"id":"j1","state":"running","stage":"translation","fraction":0.5,"message":"翻訳中","video":"v.mp4","subtitles":"s.srt","output":"o.mp4","activities":{"translation":{"fraction":0.5,"message":"翻訳中","updated_at":10}}}
+        """#
+    let decodedWithout = try decoder.decode(FileDubbingJob.self, from: Data(withoutModel.utf8))
+    #expect(decodedWithout.model == nil)
+    #expect(decodedWithout.activities?["translation"]?.model == nil)
+
+    let withModel = #"""
+        {"id":"j2","state":"running","stage":"translation","fraction":0.5,"message":"翻訳中","model":"Gemma 4 E4B","video":"v.mp4","subtitles":"s.srt","output":"o.mp4","activities":{"reference_conversion":{"fraction":1.0,"message":"準備完了","updated_at":9,"model":"IndexTTS-2.5"},"translation":{"fraction":0.5,"message":"翻訳中","updated_at":10,"model":"Gemma 4 E4B"}}}
+        """#
+    let decodedWith = try decoder.decode(FileDubbingJob.self, from: Data(withModel.utf8))
+    #expect(decodedWith.model == "Gemma 4 E4B")
+    #expect(decodedWith.activities?["reference_conversion"]?.model == "IndexTTS-2.5")
+    #expect(decodedWith.activities?["translation"]?.model == "Gemma 4 E4B")
+}

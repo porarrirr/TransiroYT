@@ -8,7 +8,7 @@ from .gemma_audio import GemmaAudio, GemmaOutputLimit, TextModel
 
 PLAMO = TextModel('pfnet/plamo-3-translate-2b-GGUF', 'f2b4599dff9b3e45c62567eac15e83186b4cb64e',
                   'plamo-3-translate-2b-Q4_K_M.gguf', 'PLaMo 3 Translate 2B Q4_K_M')
-PROTOCOL = 'pfml3-context-v2-en-visible'
+PROTOCOL = 'pfml3-context-v3-multilingual'
 
 
 class PlamoTranslationModel(GemmaAudio):
