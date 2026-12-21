@@ -19,8 +19,11 @@ settings:
     INFOPLIST_KEY_NSLocalNetworkUsageDescription: Wi-FiまたはUSBでMacに接続して音声生成と音声分析を分担します。
     INFOPLIST_KEY_UILaunchScreen_Generation: YES
     INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES
-    MARKETING_VERSION: '0.5.1'
-    CURRENT_PROJECT_VERSION: '2'
+    DEFAULT_MARKETING_VERSION: "20261221.175500"
+    DEFAULT_CURRENT_PROJECT_VERSION: "20261221.175500"
+    MARKETING_VERSION: "$(DEFAULT_MARKETING_VERSION)"
+    CURRENT_PROJECT_VERSION: "$(DEFAULT_CURRENT_PROJECT_VERSION)"
+    ENABLE_USER_SCRIPT_SANDBOXING: NO
 targets:
   TransiroYTMobile:
     type: application
@@ -35,8 +38,16 @@ targets:
       path: TransiroYTMobile.entitlements
       properties:
         com.apple.developer.kernel.increased-memory-limit: true
+    postBuildScripts:
+      - name: Stamp Build Version
+        script: '"${SRCROOT}/scripts/stamp-version.sh"'
+        basedOnDependencyAnalysis: false
 schemes:
   TransiroYTMobile:
     build:
+      preActions:
+        - name: Reset Build Version Stamp
+          script: rm -f "${OBJROOT}"/*_build_version.txt
+          settingsTarget: TransiroYTMobile
       targets:
         TransiroYTMobile: all
