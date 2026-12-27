@@ -339,6 +339,14 @@ def speaker_turns(cues: list[Cue]) -> list[list[Cue]]:
     return turns
 
 
+def caption_lines(cues: list[Cue]) -> list[SpeakerLine]:
+    """The caption turns, before any voice decides their speakers."""
+    return [SpeakerLine(i, turn[0].start, turn[-1].end, " ".join(cue.text for cue in turn),
+                        parts=[(cue.start, cue.end, cue.text) for cue in turn],
+                        boundary_before=turn[0].speaker_change, speaker_label=turn[0].speaker_label)
+            for i, turn in enumerate(speaker_turns(cues))]
+
+
 class SpeakerDiarizer:
     def __init__(self, embeddings, *, transcriber=None, language="en",
                  speakers: int | None = None, progress=None):
@@ -368,10 +376,7 @@ class SpeakerDiarizer:
 
     async def assign_voices(self, cues: list[Cue], audio: AnalysisAudio, work: Path):
         """Speaker of each turn from the voice alone; returns (lines, lines the voice cannot decide)."""
-        lines = [SpeakerLine(i, turn[0].start, turn[-1].end, " ".join(cue.text for cue in turn),
-                             parts=[(cue.start, cue.end, cue.text) for cue in turn],
-                             boundary_before=turn[0].speaker_change, speaker_label=turn[0].speaker_label)
-                 for i, turn in enumerate(speaker_turns(cues))]
+        lines = caption_lines(cues)
         embeddable = [line for line in lines if line.duration >= EMBEDDING_MIN_SECONDS
                       and line.end <= audio.duration + 0.05]
         if not embeddable:

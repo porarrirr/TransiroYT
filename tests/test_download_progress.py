@@ -302,10 +302,20 @@ async def test_progress_model_reaches_job_and_activity_status(tmp_path):
     assert status["activities"]["reference_conversion"]["model"] == "IndexTTS-2.5"
     assert status["activities"]["translation"]["model"] == "PLaMo 2B"
 
+    jobs._download_progress({"resource": "gemma", "state": "checking", "downloaded": 100, "total": 100})
+    status = jobs.public()
+    assert status["model"] == "PLaMo 2B"
+    assert status["activities"]["translation"]["message"] == "翻訳中"
+
     jobs._download_progress({"resource": "gemma", "state": "downloading", "downloaded": 20, "total": 100})
     status = jobs.public()
     assert status["model"] == "Gemma 4 E4B"
     assert status["activities"]["translation"]["model"] == "Gemma 4 E4B"
+    assert status["activities"]["translation"]["message"] == "Gemmaのモデルを取得しています（20%）"
+
+    jobs._download_progress({"resource": "gemma", "state": "complete", "downloaded": 100, "total": 100})
+    status = jobs.public()
+    assert status["activities"]["translation"]["message"] == "Gemma 4 E4Bを起動しています"
 
     gate.set()
     await jobs.task

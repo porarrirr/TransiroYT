@@ -2,6 +2,14 @@ import Foundation
 import Testing
 @testable import TransiroYT
 
+@MainActor @Test func videoURLInputExtractsLinksFromSharedText() {
+    let share = "【华为星芒OSTA O1 Pro上手 新品牌阔直板给几分？-ビリビリ】 https://b23.tv/0GI8fRe　"
+    #expect(FileDubbingView.parseURLTokens(share) == ["https://b23.tv/0GI8fRe"])
+    #expect(FileDubbingView.parseURLTokens(share + "\nhttps://youtu.be/abcdefghijk") ==
+        ["https://b23.tv/0GI8fRe", "https://youtu.be/abcdefghijk"])
+    #expect(FileDubbingView.parseURLTokens("動画タイトルだけ").isEmpty)
+}
+
 private final class QueueProtocol: URLProtocol, @unchecked Sendable {
     nonisolated(unsafe) static var handler: ((URLRequest) -> (Int, [String: Any]))?
     override class func canInit(with request: URLRequest) -> Bool { true }
@@ -119,4 +127,66 @@ private final class QueueProtocol: URLProtocol, @unchecked Sendable {
 
     store.clearDubbingQueue()
     #expect(store.dubbingQueue.isEmpty)
+}
+
+private final class CancelQueueProtocol: URLProtocol, @unchecked Sendable {
+    nonisolated(unsafe) static var handler: ((URLRequest) -> (Int, [String: Any]))?
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func startLoading() {
+        let (code, json) = Self.handler!(request)
+        client?.urlProtocol(self, didReceive: HTTPURLResponse(url: request.url!, statusCode: code, httpVersion: nil, headerFields: nil)!, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: try! JSONSerialization.data(withJSONObject: json))
+        client?.urlProtocolDidFinishLoading(self)
+    }
+    override func stopLoading() {}
+}
+
+@MainActor @Test func cancelFileDubbingStopsJobWithoutStartingQueuedItem() async throws {
+    let root = URL(fileURLWithPath: FileManager.default.currentDirectoryPath).appendingPathComponent(".local/work/dubbing-queue/cancel-test")
+    let data = root.appendingPathComponent(".local")
+    try FileManager.default.createDirectory(at: data, withIntermediateDirectories: true)
+    try "cancel-test".write(to: data.appendingPathComponent("token"), atomically: true, encoding: .utf8)
+    let configuration = URLSessionConfiguration.ephemeral
+    configuration.protocolClasses = [CancelQueueProtocol.self]
+    let session = URLSession(configuration: configuration)
+    defer { session.invalidateAndCancel(); CancelQueueProtocol.handler = nil }
+
+    nonisolated(unsafe) var state = "running"
+    nonisolated(unsafe) var deletes: [String] = []
+    nonisolated(unsafe) var posts = 0
+    CancelQueueProtocol.handler = { request in
+        switch request.url!.path {
+        case "/health":
+            return (200, ["service": "transiroyt", "version": "0.5.0", "instance_id": "cancel", "data_id": ServerHealth.dataID(for: data)])
+        case "/api/status":
+            return (200, ["ready": true, "problems": []])
+        default:
+            if request.httpMethod == "DELETE" {
+                deletes.append(request.url!.path)
+                state = "cancelled"
+                return (200, ["job": ["id": "job-active", "state": state, "stage": "translation", "fraction": 0.2, "message": "中止しました", "video": "input", "subtitles": "", "output": "output"]])
+            }
+            if request.httpMethod == "POST" {
+                posts += 1
+            }
+            return (200, ["job": ["id": "job-active", "state": state, "stage": "translation", "fraction": 0.2, "message": "中止しました", "video": "input", "subtitles": "", "output": "output"], "models": ["llama_server": true, "gemma": true, "speaker_model": true, "separation_model": true, "indextts_model": true]])
+        }
+    }
+
+    let store = BackendStore(session: session)
+    store.projectURL = root
+    await store.refresh()
+    let queued = FileDubbingRequest(output: "next.mp4", originalVolume: 0, dubVolume: 1, allowDownload: true, overwrite: false)
+    store.enqueueDubbing(queued, title: "queued")
+    #expect(store.fileDubbing?.job?.running == true)
+
+    await store.cancelFileDubbing("job-active")
+    #expect(deletes == ["/api/file-dubbing/job-active"])
+    #expect(store.cancellingJobID == nil)
+    #expect(store.fileDubbing?.job?.state == "cancelled")
+    #expect(store.errorMessage == nil)
+    // User cancellation must not automatically kick off the next queued job.
+    #expect(posts == 0)
+    #expect(store.dubbingQueue.map(\.title) == ["queued"])
 }

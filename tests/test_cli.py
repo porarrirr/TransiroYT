@@ -17,7 +17,8 @@ def test_preferences_are_shared_and_invalid_update_preserves_file(tmp_path, caps
     assert cli.load_preferences(tmp_path).youtubeQuality == '720'
     assert json.loads((tmp_path / 'product.json').read_text())['originalVolume'] == 0.25
     previous = (tmp_path / 'product.json').read_bytes()
-    for key, value in [('steps', '17'), ('speakers', '1.5'), ('dubVolume', 'NaN'), ('typo', '1')]:
+    for key, value in [('steps', '17'), ('speakers', '1.5'), ('dubVolume', 'NaN'), ('typo', '1'),
+                       ('outputMode', 'subtitles')]:
         assert cli.main(['config', 'set', key, value], support=tmp_path) != 0
         assert (tmp_path / 'product.json').read_bytes() == previous
     assert cli.main(['config', 'get'], support=tmp_path) == 0
@@ -39,6 +40,23 @@ def test_dub_request_uses_preferences_and_resolves_paths(tmp_path, monkeypatch):
     body = cli.dub_request(args, prefs)
     assert body['youtube_url'] == args.source and body['video'] is None
     assert body['youtube_quality'] == '720' and not body['allow_download']
+    assert body['dub'] and body['japanese_subtitles'] == 'none'
+
+
+def test_dub_request_writes_japanese_subtitles_or_only_subtitles(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    # The app's output choice in product.json does not change what the dub command makes.
+    prefs = cli.Preferences(outputDirectory=str(tmp_path), outputMode='subtitles', japaneseSubtitles='track')
+    body = cli.dub_request(cli.parser().parse_args(['dub', 'film.mp4']), prefs)
+    assert (body['dub'], body['japanese_subtitles'], Path(body['output']).suffix) == (True, 'none', '.mp4')
+    body = cli.dub_request(cli.parser().parse_args(['dub', 'film.mp4', '--japanese-subtitles', 'track']), prefs)
+    assert (body['dub'], body['japanese_subtitles'], Path(body['output']).suffix) == (True, 'track', '.mp4')
+    args = cli.parser().parse_args(['dub', 'film.mp4', '--subtitles-only', '--japanese-subtitles', 'srt'])
+    body = cli.dub_request(args, prefs)
+    assert (body['dub'], body['japanese_subtitles']) == (False, 'srt')
+    assert body['output'].endswith('.ja.srt')
+    with pytest.raises(RuntimeError, match='--japanese-subtitles'):
+        cli.dub_request(cli.parser().parse_args(['dub', 'film.mp4', '--subtitles-only']), prefs)
 
 
 def connected_client(tmp_path, handler):

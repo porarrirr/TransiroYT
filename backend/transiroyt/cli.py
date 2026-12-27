@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Literal
 
 import httpx
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 SUPPORT = Path.home() / 'Library/Application Support/TransiroYT'
 API = 'http://127.0.0.1:8765'
@@ -28,6 +28,15 @@ class Preferences(BaseModel):
     speakers: int | None = Field(default=None, ge=1, le=20, strict=True)
     youtubeQuality: Literal['best', '2160', '1440', '1080', '720', '480', '360'] = 'best'
     steps: int | None = Field(default=None, ge=4, le=16, strict=True)
+    # The app's output choice; the dub command takes its own flags instead.
+    outputMode: Literal['dub', 'subtitles'] | None = None
+    japaneseSubtitles: Literal['none', 'srt', 'track'] | None = None
+
+    @model_validator(mode='after')
+    def subtitles_only_has_a_format(self):
+        if self.outputMode == 'subtitles' and self.japaneseSubtitles in (None, 'none'):
+            raise ValueError('outputMode subtitles needs japaneseSubtitles srt or track')
+        return self
 
 
 def load_preferences(support):
@@ -82,7 +91,11 @@ def parser():
     dub = commands.add_parser('dub', help='動画またはYouTube URLを吹き替え')
     dub.add_argument('source', help='動画ファイル、またはYouTube URL')
     dub.add_argument('--subtitles', type=Path, help='SRT字幕（省略可）')
-    dub.add_argument('-o', '--output', type=Path, help='出力MP4（省略時は設定の保存先）')
+    dub.add_argument('-o', '--output', type=Path, help='出力MP4、字幕だけのSRT出力では.srt（省略時は設定の保存先）')
+    dub.add_argument('--japanese-subtitles', choices=['none', 'srt', 'track'], default='none',
+                     help='日本語字幕: srtはSRTファイル、trackは動画の字幕トラック')
+    dub.add_argument('--subtitles-only', action='store_true',
+                     help='吹き替えずに日本語字幕だけを作成（--japanese-subtitles srtまたはtrackが必要）')
     dub.add_argument('--original-volume', type=float)
     dub.add_argument('--dub-volume', type=float)
     dub.add_argument('--speakers', type=int)
@@ -212,9 +225,13 @@ def configure(args, support, client):
 def dub_request(args, preferences):
     youtube = args.source.startswith(('https://', 'http://'))
     name = 'YouTube' if youtube else Path(args.source).stem
-    output = args.output or Path(preferences.outputDirectory).expanduser() / f'{name}-{uuid.uuid4().hex[:8]}.ja.mp4'
+    if args.subtitles_only and args.japanese_subtitles == 'none':
+        raise RuntimeError('--subtitles-onlyには--japanese-subtitles srtまたはtrackを指定してください。')
+    extension = 'srt' if args.subtitles_only and args.japanese_subtitles == 'srt' else 'mp4'
+    output = args.output or Path(preferences.outputDirectory).expanduser() / f'{name}-{uuid.uuid4().hex[:8]}.ja.{extension}'
     payload = {'output': str(output.expanduser().resolve()), 'language': args.language,
-               'overwrite': args.overwrite, 'allow_download': not args.no_download}
+               'overwrite': args.overwrite, 'allow_download': not args.no_download,
+               'dub': not args.subtitles_only, 'japanese_subtitles': args.japanese_subtitles}
     if youtube:
         if args.subtitles:
             raise RuntimeError('YouTube URLと字幕ファイルは同時に指定できません。')

@@ -12,13 +12,16 @@ import plistlib
 import re
 import shutil
 import subprocess
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import httpx
 from build_dmg import (
     ROOT,
     compile_bytecode,
+    is_local_replaceable,
     preview_build_version,
     preview_signing_identity,
     run,
@@ -35,7 +38,11 @@ def validate_base(app, root=ROOT):
     if distribution["channel"] != "preview":
         raise ValueError("ローカル更新の元にはpreviewアプリを指定してください。")
     manifest = runtime / "local-build-inputs.json"
-    if not manifest.is_file() or json.loads(manifest.read_text()) != runtime_inputs(root):
+    if not manifest.is_file():
+        raise ValueError("依存・ヘルパーの構成記録がないか変更されています。build_dmg.py --channel preview --app-onlyで再ビルドしてください。")
+    saved = {name: digest for name, digest in json.loads(manifest.read_text()).items()
+             if not is_local_replaceable(name)}
+    if saved != runtime_inputs(root):
         raise ValueError("依存・ヘルパーの構成記録がないか変更されています。build_dmg.py --channel preview --app-onlyで再ビルドしてください。")
     return runtime
 
@@ -68,9 +75,16 @@ def copy_sources(runtime, root=ROOT):
     changed["model-notices"] = sync_files(
         {path.relative_to(root / "distribution/licenses/models"): path for path in (root / "distribution/licenses/models").rglob("*") if path.is_file()},
         runtime / "licenses/supplemental/models")
-    shutil.copy2(root / "distribution/licenses/models.json", runtime / "licenses/supplemental/models.json")
-    shutil.copy2(root / "docs/licenses.md", runtime / "licenses/README-ja.md")
-    shutil.copy2(root / "distribution/fallback-models.lock.json", runtime / "fallback-models.lock.json")
+    for source, destination in [
+        (root / "distribution/licenses/models.json", runtime / "licenses/supplemental/models.json"),
+        (root / "docs/licenses.md", runtime / "licenses/README-ja.md"),
+        (root / "distribution/THIRD_PARTY_NOTICES.txt", runtime / "licenses/THIRD_PARTY_NOTICES.txt"),
+        (root / "distribution/models.lock.json", runtime / "models.lock.json"),
+        (root / "distribution/fallback-models.lock.json", runtime / "fallback-models.lock.json"),
+    ]:
+        if source.is_file():
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(source, destination)
     return changed
 
 
@@ -154,20 +168,30 @@ def main():
     work.mkdir(parents=True, exist_ok=True)
     started = time.monotonic()
     timings = {}
+    lock = threading.Lock()
 
     def stage(name, action):
         beginning = time.monotonic()
         result = action()
-        timings[name] = round(time.monotonic() - beginning, 3)
-        print(f"{name}: {timings[name]:.1f}秒", flush=True)
-        (work / "timings.json").write_text(json.dumps({**timings, "total": round(time.monotonic() - started, 3)}, indent=2))
+        elapsed = round(time.monotonic() - beginning, 3)
+        with lock:
+            timings[name] = elapsed
+            print(f"{name}: {elapsed:.1f}秒", flush=True)
+            (work / "timings.json").write_text(json.dumps({**timings, "total": round(time.monotonic() - started, 3)}, indent=2))
         return result
 
-    stage("元アプリの署名検証", lambda: run("codesign", "--verify", "--deep", "--strict", base))
-    stage("Rust音声処理のビルド", build_native_audio)
-    stage("Swiftビルド", lambda: run("swift", "build", "--package-path", ROOT / "apple/Desktop", "-c", "release",
-                                    "--scratch-path", ROOT / ".local/DesktopBuild"))
-    stage("署名済みランタイムの複製", lambda: run("cp", "-cR", base, app))
+    # Verify the base bundle, build Rust/Swift binaries, and APFS-clone the bundle concurrently.
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        futures = [
+            pool.submit(stage, "元アプリの署名検証", lambda: run("codesign", "--verify", "--deep", "--strict", base)),
+            pool.submit(stage, "Rust音声処理のビルド", build_native_audio),
+            pool.submit(stage, "Swiftビルド", lambda: run("swift", "build", "--package-path", ROOT / "apple/Desktop", "-c", "release",
+                                                      "--scratch-path", ROOT / ".local/DesktopBuild")),
+            pool.submit(stage, "署名済みランタイムの複製", lambda: run("cp", "-cR", base, app)),
+        ]
+        for future in futures:
+            future.result()
+
     runtime = app / "Contents/Resources/Runtime"
     changed = stage("コードとガイドの反映", lambda: copy_sources(runtime))
     binary_directory = subprocess.check_output(["swift", "build", "--package-path", str(ROOT / "apple/Desktop"),
@@ -178,7 +202,10 @@ def main():
     for rpath in re.findall(r"cmd LC_RPATH\s+cmdsize \d+\s+path ([^\n]+?) \(offset", commands):
         if rpath.startswith("/") and not rpath.startswith(("/usr/lib/", "/System/Library/")):
             run("install_name_tool", "-delete_rpath", rpath, executable)
-    stage("アイコン", lambda: run("swift", ROOT / "scripts/create_app_icon.swift", app / "Contents/Resources"))
+    source_icon = ROOT / "assets/AppIcon.png"
+    target_icon = app / "Contents/Resources/AppIcon.icns"
+    if not target_icon.is_file() or source_icon.stat().st_mtime_ns > target_icon.stat().st_mtime_ns:
+        stage("アイコン", lambda: run("swift", ROOT / "scripts/create_app_icon.swift", app / "Contents/Resources"))
     plist = app / "Contents/Info.plist"
     info = plistlib.loads(plist.read_bytes())
     info["CFBundleVersion"] = preview_build_version()
@@ -194,7 +221,7 @@ def main():
            "PATH": str(runtime / "bin") + ":/usr/bin:/bin", "PYTHONDONTWRITEBYTECODE": "1",
            "TRANSIROYT_DATA_DIR": str(work / "validation-data")}
     env.pop("PYTHONHOME", None)
-    stage("同梱ランタイムの検証", lambda: run(runtime / "python-api/bin/python3.12", "-B", "-s", "-c",
+    stage("同梱ランタイムの検査", lambda: run(runtime / "python-api/bin/python3.12", "-B", "-s", "-c",
         "from transiroyt.installation import check_consumer_runtime; from transiroyt.config import Settings; "
         "check_consumer_runtime(Settings()); from transiroyt.app import create_app; create_app(Settings())", env=env))
     if args.install:

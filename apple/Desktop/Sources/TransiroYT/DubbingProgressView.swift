@@ -6,9 +6,21 @@ struct DubbingProgressView: View {
     @State private var workersUnavailable = false
     let job: FileDubbingJob
     let cancel: () -> Void
-    private let stages = [("取得", "arrow.down"), ("音声の分析", "waveform.path"), ("話者の判定", "person.wave.2"), ("翻訳・音声生成", "waveform"), ("動画の書き出し", "film.stack")]
+    private var stages: [(String, String)] {
+        job.subtitlesOnly
+            ? [("取得", "arrow.down"), ("字幕の準備", "captions.bubble"), ("翻訳", "character.book.closed"), ("字幕の書き出し", "doc.text")]
+            : [("取得", "arrow.down"), ("音声の分析", "waveform.path"), ("話者の判定", "person.wave.2"), ("翻訳・音声生成", "waveform"), ("動画の書き出し", "film.stack")]
+    }
     private var current: Int {
-        switch job.stage {
+        if job.subtitlesOnly {
+            return switch job.stage {
+            case "download", "model_download": 0
+            case "prepare": 1
+            case "translation": 2
+            default: 3
+            }
+        }
+        return switch job.stage {
         case "download", "model_download": 0
         case "prepare": 1
         case "speakers", "reference_conversion": 2
@@ -16,32 +28,36 @@ struct DubbingProgressView: View {
         default: 4
         }
     }
+    // The dub's translation and synthesis share one step, shown with the synthesis progress.
+    private var synthesisStep: Bool { !job.subtitlesOnly && current == 3 }
     private var progress: Double? {
         if job.stage == "download" { return job.downloads?["youtube"]?.fraction }
-        if current == 3 { return job.activities?["synthesis"]?.fraction }
+        if synthesisStep { return job.activities?["synthesis"]?.fraction }
         if job.stage == "model_download" || job.stage == "mix" { return nil }
         return job.fraction
     }
     private var activeModel: String? {
-        if current == 3, let synthesis = job.activities?["synthesis"] {
+        if synthesisStep, let synthesis = job.activities?["synthesis"] {
             return synthesis.model ?? job.model
         }
         return job.activities?[job.stage]?.model ?? job.model
     }
+
+    private var cancelling: Bool { store.cancellingJobID == job.id }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 30) {
             header
             stageOverview
             activityProgress
-            workerProgress
+            if !job.subtitlesOnly { workerProgress }
             downloadProgress
             Divider()
             HStack {
                 Image(systemName: "film").font(.system(size: 12)).foregroundStyle(.tertiary)
                 Text(URL(fileURLWithPath: job.output).lastPathComponent).font(.system(size: 11)).foregroundStyle(.tertiary).lineLimit(1)
                 Spacer()
-                Button("中止", action: cancel).buttonStyle(.plain).font(.system(size: 12)).foregroundStyle(.secondary)
+                cancelButton(controlSize: .small)
             }
         }
         .task {
@@ -56,10 +72,11 @@ struct DubbingProgressView: View {
     }
 
     private var header: some View {
-        HStack {
+        HStack(spacing: 12) {
             HStack(spacing: 8) {
                 Circle().fill(Color.yellow).frame(width: 5, height: 5)
-                Text("吹き替えを作成中").font(.system(size: 12, weight: .medium))
+                Text(cancelling ? "作業を中断しています…" : (job.subtitlesOnly ? "日本語字幕を作成中" : "吹き替えを作成中"))
+                    .font(.system(size: 12, weight: .medium))
             }.foregroundStyle(.secondary)
             Spacer()
             if let started = job.startedAt {
@@ -69,19 +86,38 @@ struct DubbingProgressView: View {
                         .monospacedDigit().font(.system(size: 12, design: .monospaced)).foregroundStyle(.secondary)
                 }
             }
+            cancelButton(controlSize: .regular)
         }
+    }
+
+    private func cancelButton(controlSize: ControlSize) -> some View {
+        Button(role: .destructive, action: cancel) {
+            HStack(spacing: 6) {
+                if cancelling {
+                    ProgressView().controlSize(.small)
+                } else {
+                    Image(systemName: "stop.fill").font(.system(size: 10))
+                }
+                Text(cancelling ? "中断中…" : "作業を中断")
+                    .fontWeight(.medium)
+            }
+        }
+        .buttonStyle(.bordered)
+        .controlSize(controlSize)
+        .disabled(cancelling)
+        .help("実行中の作業を中断します")
     }
 
     private var stageOverview: some View {
         HStack(alignment: .top, spacing: 44) {
             VStack(alignment: .leading, spacing: 24) {
                 VStack(alignment: .leading, spacing: 10) {
-                    Text("\(String(format: "%02d", current + 1)) / 05")
+                    Text("\(String(format: "%02d", current + 1)) / \(String(format: "%02d", stages.count))")
                         .font(.system(size: 12, weight: .medium, design: .monospaced)).foregroundStyle(.secondary)
                     Text(stages[current].0).font(.system(size: 28, weight: .semibold)).tracking(-1)
                 }
                 HStack(spacing: 8) {
-                    Text(current == 3 ? "音声生成の進捗" : "現在の工程の進捗").font(.caption).foregroundStyle(.secondary)
+                    Text(synthesisStep ? "音声生成の進捗" : "現在の工程の進捗").font(.caption).foregroundStyle(.secondary)
                     if let activeModel, !activeModel.isEmpty {
                         modelBadge(activeModel)
                     }
@@ -102,7 +138,7 @@ struct DubbingProgressView: View {
             }.frame(maxWidth: .infinity, alignment: .leading)
             VStack(alignment: .leading, spacing: 0) {
                 ForEach(stages.indices, id: \.self) { index in
-                    let parallel = index == 2 && current == 3 && (job.activities?["speakers"]?.fraction ?? 1) < 1
+                    let parallel = index == 2 && synthesisStep && (job.activities?["speakers"]?.fraction ?? 1) < 1
                     let active = index == current || parallel
                     HStack(alignment: .top, spacing: 14) {
                         VStack(spacing: 6) {
@@ -134,7 +170,8 @@ struct DubbingProgressView: View {
     private var activityProgress: some View {
         GroupBox("工程別の進み具合") {
             VStack(alignment: .leading, spacing: 16) {
-                ForEach([("speakers", "話者の判定"), ("reference_conversion", "参照音声の調整"), ("translation", "翻訳"), ("synthesis", "音声生成")], id: \.0) { stage, title in
+                ForEach(job.subtitlesOnly ? [("translation", "翻訳")]
+                        : [("speakers", "話者の判定"), ("reference_conversion", "参照音声の調整"), ("translation", "翻訳"), ("synthesis", "音声生成")], id: \.0) { stage, title in
                     let activity = job.activities?[stage]
                     VStack(alignment: .leading, spacing: 6) {
                         HStack(spacing: 8) {

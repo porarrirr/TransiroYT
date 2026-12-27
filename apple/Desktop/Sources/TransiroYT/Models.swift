@@ -106,7 +106,12 @@ struct FileDubbingJob: Decodable, Sendable, Equatable {
     var startedAt: Double? = nil
     var downloads: [String: Download]? = nil
     var activities: [String: Activity]? = nil
+    var dub: Bool? = nil
+    var japaneseSubtitles: String? = nil
+    // The SRT written beside a dubbed MP4.
+    var subtitleFile: String? = nil
     var running: Bool { state == "running" }
+    var subtitlesOnly: Bool { dub == false }
 }
 
 struct FileDubbingRequest: Encodable, Equatable {
@@ -121,6 +126,60 @@ struct FileDubbingRequest: Encodable, Equatable {
     var overwrite: Bool
     var youtubeUrl: String? = nil
     var youtubeQuality: String? = nil
+    var dub = true
+    var japaneseSubtitles = "none"
+    var outputKind: DubbingOutput? { DubbingOutput(dub: dub, japaneseSubtitles: japaneseSubtitles) }
+}
+
+/// What a job writes: the dub, Japanese subtitles (an SRT file or a subtitle
+/// track in the MP4), or both. Only valid pairs exist, so subtitles-only
+/// always has a subtitle format.
+enum DubbingOutput: String, CaseIterable, Identifiable {
+    case dub, dubWithSRT, dubWithTrack, subtitlesSRT, subtitlesTrack
+    var id: Self { self }
+
+    init?(dub: Bool, japaneseSubtitles: String) {
+        guard let value = Self.allCases.first(where: { $0.dub == dub && $0.japaneseSubtitles == japaneseSubtitles })
+        else { return nil }
+        self = value
+    }
+
+    var dub: Bool { [.dub, .dubWithSRT, .dubWithTrack].contains(self) }
+    var japaneseSubtitles: String {
+        switch self {
+        case .dub: "none"
+        case .dubWithSRT, .subtitlesSRT: "srt"
+        case .dubWithTrack, .subtitlesTrack: "track"
+        }
+    }
+    var fileExtension: String { self == .subtitlesSRT ? "srt" : "mp4" }
+    var label: String {
+        switch self {
+        case .dub: "吹き替え"
+        case .dubWithSRT: "吹き替え＋日本語字幕（SRTファイル）"
+        case .dubWithTrack: "吹き替え＋日本語字幕（動画に追加）"
+        case .subtitlesSRT: "日本語字幕のみ（SRTファイル）"
+        case .subtitlesTrack: "日本語字幕のみ（動画に追加）"
+        }
+    }
+    var shortLabel: String {
+        switch self {
+        case .dub: "吹き替え"
+        case .dubWithSRT: "吹き替え＋SRT"
+        case .dubWithTrack: "吹き替え＋字幕"
+        case .subtitlesSRT: "字幕のみ（SRT）"
+        case .subtitlesTrack: "字幕のみ"
+        }
+    }
+    var detail: String {
+        switch self {
+        case .dub: "話者ごとの声で吹き替えたMP4を作成します。"
+        case .dubWithSRT: "吹き替えたMP4と、同じ名前の日本語字幕（.srt）を作成します。"
+        case .dubWithTrack: "吹き替えたMP4に日本語字幕を追加します。プレーヤーの字幕メニューで表示を切り替えられます。"
+        case .subtitlesSRT: "吹き替えずに、日本語字幕（.srt）だけを作成します。"
+        case .subtitlesTrack: "吹き替えずに、元の音声のMP4に日本語字幕を追加します。プレーヤーの字幕メニューで表示を切り替えられます。"
+        }
+    }
 }
 
 enum DesktopError: LocalizedError {

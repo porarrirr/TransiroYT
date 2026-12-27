@@ -1,0 +1,23 @@
+name: Windows preview checks
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: '3.12'
+      - uses: dtolnay/rust-toolchain@stable
+      - run: uv sync --locked
+      - run: uv run ruff check backend scripts tests windows
+      - run: uv run pytest -q tests/test_windows_desktop.py tests/test_windows_inference.py tests/test_windows_platform.py tests/test_windows_build.py
+      - name: Compile native launcher
+        shell: pwsh
+        run: '& "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe" /nologo /target:winexe /reference:System.Windows.Forms.dll /out:"$env:RUNNER_TEMP\TransiroYT.exe" windows/Launcher.cs'
+      - name: Check Windows Tk runtime
+        run: uv run python -c "from pathlib import Path; from windows.desktop import configure_tk; configure_tk(Path.cwd()); import tkinter; root = tkinter.Tk(); root.withdraw(); root.update(); root.destroy()"
+      - run: git diff --check

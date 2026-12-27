@@ -9,9 +9,12 @@ transiroyt --help</pre>
 <h2>吹き替え</h2>
 <pre>transiroyt dub video.mp4 --subtitles video.en.srt -o video.ja.mp4
 transiroyt dub 'https://www.youtube.com/watch?v=VIDEO_ID'
+transiroyt dub video.mp4 --japanese-subtitles track
+transiroyt dub video.mp4 --subtitles-only --japanese-subtitles srt
 transiroyt status
 transiroyt cancel JOB_ID</pre>
 <p>アプリが起動していなければ自動起動します。動画のパスは現在のフォルダを基準に解釈します。字幕は省略可能です。保存先・音量・話者数・画質・生成ステップ数はアプリと同じ設定を使い、オプションで今回だけ変更できます。必要なモデルは自動取得します（停止するには<code>--no-download</code>）。出力の上書きは<code>--overwrite</code>を指定した場合だけ許可します。</p>
+<p><code>--japanese-subtitles srt</code>は吹き替えたMP4と同じ名前の日本語字幕（.srt）を、<code>track</code>はMP4の字幕トラックを追加します。<code>--subtitles-only</code>は吹き替えずに日本語字幕だけを作成し、<code>srt</code>では.srt、<code>track</code>では元の音声のMP4を出力します。CLIはアプリで選んだ「作成するもの」を使わず、指定がなければ吹き替えだけを作成します。</p>
 <p>既定では完了まで待機し、進捗を標準エラー、結果のJSONを標準出力へ返します。正常終了は0、失敗・中止は非0です。<code>--no-wait</code>は開始したジョブのIDを含むJSONを返して終了します。Ctrl+Cは待機だけを終了し、吹き替えはアプリで継続します。中止するには<code>cancel</code>を使ってください。アプリは処理中も起動したままにしてください。</p>
 <p>同時実行はアプリと共有の1件です。実行中のジョブがある場合、新しい開始要求は拒否します。CLIからGUIの待機キューへの追加はできません。GUIが次のジョブを開始し、待機中のCLIが元の結果を取得できなかった場合は非0で終了するため、ライブラリで完成結果を確認してください。</p>
 <h2>保存先・音量などの設定</h2>

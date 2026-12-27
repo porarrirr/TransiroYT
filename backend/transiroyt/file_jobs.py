@@ -25,7 +25,7 @@ from .whisper_transcription import MODEL_FILES as WHISPER_FILES
 from .whisper_transcription import MODEL_REPO as WHISPER_REPO
 from .whisper_transcription import MODEL_REVISION as WHISPER_REVISION
 from .whisper_transcription import WhisperUnavailable
-from .youtube_file import download_youtube, youtube_video_id
+from .youtube_file import download_video
 
 logger = logging.getLogger(__name__)
 
@@ -114,7 +114,6 @@ class FileDubbingJobs:
                                    "Sarashinaは英語の原文だけに使います。設定で他の使用先を追加してください。")
         job_id = uuid.uuid4().hex
         if youtube_url:
-            youtube_video_id(youtube_url)
             directory = self.settings.data / "file-dubbing-downloads" / job_id
             options = replace(options, video=directory / "source.mp4", subtitles=directory / "source.srt")
             options.validate(require_inputs=False)
@@ -130,7 +129,10 @@ class FileDubbingJobs:
             dubber = self.dubber_factory(options, self._progress)  # Validates the request first.
         self.job = {"id": job_id, "state": "running", "stage": "prepare", "fraction": 0.0,
                     "message": "開始しています", "model": None, "video": str(options.video), "subtitles": str(options.subtitles),
-                    "output": str(options.output), "started_at": time.time(), "error": None, "summary": None,
+                    "output": str(options.output), "dub": options.dub,
+                    "japanese_subtitles": options.japanese_subtitles,
+                    "subtitle_file": str(options.japanese_subtitle_file) if options.japanese_subtitle_file else None,
+                    "started_at": time.time(), "error": None, "summary": None,
                     "speakers": None, "downloads": {}, "activities": {}}
         self.task = asyncio.create_task(self._run(dubber, self.job, options, youtube_url, youtube_quality, embedded_subtitles))
         return self.public()
@@ -183,21 +185,24 @@ class FileDubbingJobs:
         if resource in ("gemma", "plamo") and update.get("total"):
             model = "PLaMo 2B" if resource == "plamo" else "Gemma"
             display_model = "PLaMo 2B" if resource == "plamo" else "Gemma 4 E4B"
-            self._translation_note(f"{model}のモデルを取得しています（{update['downloaded'] / update['total']:.0%}）",
-                                   model=display_model)
+            if update.get("state") == "downloading":
+                self._translation_note(f"{model}のモデルを取得しています（{update['downloaded'] / update['total']:.0%}）",
+                                       model=display_model)
+            elif update.get("state") == "complete":
+                self._translation_note(f"{display_model}を起動しています", model=display_model)
         # Model preparation runs alongside analysis and translation. Its events
         # belong in the resource rows and must not replace the active pipeline.
         if resource != "youtube":
             return
         total = update.get("total")
         fraction = min(1.0, update["downloaded"] / total) if total else 0.0
-        message = "YouTubeの動画・字幕をダウンロードしています"
+        message = "動画・字幕をダウンロードしています"
         if update["state"] == "checking":
-            message = "YouTubeの動画・字幕の取得情報を確認しています"
+            message = "動画・字幕の取得情報を確認しています"
         elif update["state"] == "processing":
-            message = "YouTubeの動画と音声を結合しています"
+            message = "動画と音声を結合しています"
         elif update["state"] == "complete":
-            message = "YouTubeの動画・字幕を取得しました"
+            message = "動画・字幕を取得しました"
         self._progress("download", fraction, message)
 
     async def _run(self, dubber, job, options, youtube_url=None, youtube_quality="best", embedded_subtitles=False):
@@ -209,8 +214,8 @@ class FileDubbingJobs:
                     options = replace(options, subtitles=options.subtitles.with_name("transcribed.srt"), transcribe=True)
                 dubber = self.dubber_factory(options, self._progress)
             if youtube_url:
-                self._progress("download", 0.0, "YouTubeの動画と字幕をダウンロードしています")
-                metadata = await download_youtube(self.settings, youtube_url, options.video.parent,
+                self._progress("download", 0.0, "動画と字幕をダウンロードしています")
+                metadata = await download_video(self.settings, youtube_url, options.video.parent,
                                                   options.source_language, quality=youtube_quality, progress=self._download_progress)
                 if not metadata["subtitles"]:
                     options = replace(options, transcribe=True)

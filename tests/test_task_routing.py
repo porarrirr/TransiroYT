@@ -368,3 +368,34 @@ async def test_file_dubber_supports_three_arg_and_model_progress(tmp_path):
     assert seen[0][3] == 'PLaMo 2B'
     assert any(m == 'Gemma 4 E4B' for _, _, _, m in seen)
     assert seen[-1][1] == 1.0 and seen[-1][3] == 'PLaMo 2B · Gemma 4 E4B'
+
+
+async def test_shortening_progress_labels_shortening_without_overwriting_translation_model(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    from transiroyt.dubbing_options import FileDubbingOptions
+    from transiroyt.session_models import Segment
+
+    config = TaskRoutingConfig(enabled=True, translation=TaskRoute(chain=['bing', 'plamo']),
+                               shortening=TaskRoute(chain=['gemma']))
+    save_routes(tmp_path, config)
+    video, srt = Path(tmp_path / 'v.mp4'), Path(tmp_path / 's.srt')
+    video.write_bytes(b'video')
+    srt.write_text('1\n00:00:00,000 --> 00:00:01,000\nHello\n')
+    monkeypatch.setattr('transiroyt.anonymous_translation.translate_text',
+                        AsyncMock(return_value='一秒の枠ではとても読み切れないほど長い吹き替え訳文です。'))
+    seen = []
+    dubber = FileDubber(
+        Settings(data=tmp_path), FileDubbingOptions(video, srt, tmp_path / 'o.mp4'),
+        progress=lambda stage, fraction, message, model=None: seen.append((stage, fraction, message, model)),
+    )
+    dubber.task_router.local.complete = AsyncMock(return_value='{"T0":"短い訳です。"}')
+    seg = Segment(0, 0.0, 1.0, 'Hello', speech_limit=1.0)
+    await dubber._translate(None, [seg], [None], 'en', tmp_path)
+    assert seg.text == '短い訳です。'
+    assert any(model == 'Gemma 4 E4B（訳文の短縮）' and '長い訳文を短縮しています' in msg
+               for _, _, msg, model in seen)
+    # Batch completion restores the translation engine rather than claiming Gemma translated it.
+    batch_done = [item for item in seen if item[1] == 1.0 and '区間完了' in item[2]]
+    assert batch_done and batch_done[-1][3] == 'Bing翻訳'
+    assert seen[-1][3] == 'Bing翻訳 · Gemma 4 E4B（訳文の短縮）'

@@ -8,6 +8,7 @@ struct FileDubbingView: View {
     @State private var youtubeURL = ""
     @State private var quickURL = ""
     @State private var youtubeQuality = "best"
+    @State private var outputKind = DubbingOutput.dub
     @State private var video: URL?
     @State private var subtitles: URL?
     @State private var useFile = false
@@ -17,8 +18,8 @@ struct FileDubbingView: View {
     @State private var queueDropTarget = false
     private var job: FileDubbingJob? { store.fileDubbing?.job }
     private var running: Bool { job?.running == true }
-    private var idleURLs: [String] { parseURLTokens(youtubeURL) }
-    private var quickURLs: [String] { parseURLTokens(quickURL) }
+    private var idleURLs: [String] { Self.parseURLTokens(youtubeURL) }
+    private var quickURLs: [String] { Self.parseURLTokens(quickURL) }
     private var inputReady: Bool { useFile ? video != nil : !idleURLs.isEmpty }
 
     var body: some View {
@@ -58,8 +59,11 @@ struct FileDubbingView: View {
             }
         }
         .task(id: preferencesRevision) {
-            do { youtubeQuality = try ProductPreferences.load().youtubeQuality }
-            catch { store.errorMessage = error.localizedDescription }
+            do {
+                let preferences = try ProductPreferences.load()
+                youtubeQuality = preferences.youtubeQuality
+                outputKind = preferences.output
+            } catch { store.errorMessage = error.localizedDescription }
         }
     }
 
@@ -103,11 +107,11 @@ struct FileDubbingView: View {
                         Image(systemName: "link")
                             .font(.system(size: 13))
                             .foregroundStyle(.secondary)
-                        TextField("YouTube URLを追加", text: $quickURL, prompt: Text("YouTubeのURLを貼り付けてキューに追加（複数可）"))
+                        TextField("動画URLを追加", text: $quickURL, prompt: Text("動画URLを貼り付けてキューに追加（複数可）"))
                             .textFieldStyle(.plain)
                             .font(.system(size: 13))
                             .onSubmit { enqueueQuickURLs() }
-                            .accessibilityLabel("キューに追加するYouTube URL")
+                            .accessibilityLabel("キューに追加する動画URL")
                         if !quickURL.isEmpty {
                             Button { quickURL = "" } label: { Image(systemName: "xmark.circle.fill") }
                                 .buttonStyle(.plain)
@@ -121,6 +125,7 @@ struct FileDubbingView: View {
                     .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Color.primary.opacity(0.12)))
 
                     qualityPicker(compact: true)
+                    outputPicker(compact: true)
 
                     Button("ファイル…", systemImage: "film.stack") { selectFilesForQueue() }
                         .controlSize(.regular)
@@ -216,6 +221,9 @@ struct FileDubbingView: View {
                     if item.request.subtitles != nil {
                         queueTag("SRT付き")
                     }
+                    if let kind = item.request.outputKind, kind != .dub {
+                        queueTag(kind.shortLabel)
+                    }
                     HStack(spacing: 2) {
                         Button {
                             store.moveQueuedDubbing(from: index, direction: -1)
@@ -271,7 +279,7 @@ struct FileDubbingView: View {
 
     private var input: some View {
         VStack(alignment: .leading, spacing: 32) {
-            Text("日本語吹き替え")
+            Text(outputKind.dub ? "日本語吹き替え" : "日本語字幕")
                 .font(.system(size: 40, weight: .semibold, design: .default)).tracking(-1.5)
                 .padding(.bottom, 10)
             HStack(spacing: 24) {
@@ -317,9 +325,9 @@ struct FileDubbingView: View {
                     HStack(spacing: 16) {
                         HStack(spacing: 14) {
                             Image(systemName: "link").font(.system(size: 18, weight: .light)).foregroundStyle(.secondary)
-                            TextField("YouTube URL", text: $youtubeURL, prompt: Text("YouTubeのURLを貼り付け"))
+                            TextField("動画URL", text: $youtubeURL, prompt: Text("YouTube・BilibiliのURLを貼り付け"))
                                 .textFieldStyle(.plain).font(.system(size: 18)).onSubmit { start() }
-                                .accessibilityLabel("YouTube URL")
+                                .accessibilityLabel("動画URL")
                             if !youtubeURL.isEmpty {
                                 Button { youtubeURL = "" } label: { Image(systemName: "xmark.circle.fill") }
                                     .buttonStyle(.plain).foregroundStyle(.tertiary).accessibilityLabel("URLを消去")
@@ -335,6 +343,10 @@ struct FileDubbingView: View {
                             .font(.caption).foregroundStyle(.secondary)
                     }
                 }
+            }
+            VStack(alignment: .leading, spacing: 6) {
+                outputPicker(compact: false)
+                Text(outputKind.detail).font(.caption).foregroundStyle(.secondary)
             }
             if !store.connected {
                 Label(store.starting ? "接続中" : "未接続", systemImage: "circle.dotted")
@@ -380,6 +392,31 @@ struct FileDubbingView: View {
         }
     }
 
+    @ViewBuilder
+    private func outputPicker(compact: Bool) -> some View {
+        let picker = Picker("作成するもの", selection: Binding(get: { outputKind }, set: { kind in
+            do {
+                var preferences = try ProductPreferences.load()
+                preferences.output = kind
+                try preferences.save()
+                outputKind = kind
+            } catch { store.errorMessage = error.localizedDescription }
+        })) {
+            ForEach(DubbingOutput.allCases) { kind in
+                Text(compact ? kind.shortLabel : kind.label).tag(kind)
+            }
+        }
+        .pickerStyle(.menu)
+        .fixedSize()
+        .font(compact ? .caption : .callout)
+        .accessibilityLabel("作成するもの")
+        if compact {
+            picker.labelsHidden().help("キューに追加する項目で作成するもの")
+        } else {
+            picker
+        }
+    }
+
     private var startButton: some View {
         Button(action: start) {
             HStack(spacing: 10) {
@@ -410,16 +447,25 @@ struct FileDubbingView: View {
             Label(job.state == "done" ? "完了" : job.state == "error" ? "作成失敗" : "中止", systemImage: job.state == "done" ? "checkmark.circle" : "exclamationmark.circle")
                 .font(.title2.weight(.semibold))
             if job.state == "done" {
-                Text(URL(fileURLWithPath: job.output).lastPathComponent).foregroundStyle(.secondary)
+                let output = URL(fileURLWithPath: job.output)
+                let files = [output] + (job.subtitleFile.map { [URL(fileURLWithPath: $0)] } ?? [])
+                ForEach(files, id: \.self) { Text($0.lastPathComponent).foregroundStyle(.secondary) }
                 if let summary = job.summary {
                     HStack(spacing: 24) {
-                        Text("吹き替え \(summary.ready)区間")
-                        if summary.skipped > 0 { Text("元音声 \(summary.skipped)区間") }
+                        if job.subtitlesOnly {
+                            Text("字幕 \(summary.ready)区間")
+                            if summary.skipped > 0 { Text("翻訳できなかった区間 \(summary.skipped)") }
+                        } else {
+                            Text("吹き替え \(summary.ready)区間")
+                            if summary.skipped > 0 { Text("元音声 \(summary.skipped)区間") }
+                        }
                     }.font(.callout).monospacedDigit()
                 }
                 HStack {
-                    Button("再生", systemImage: "play.fill") { NSWorkspace.shared.open(URL(fileURLWithPath: job.output)) }
-                    Button("Finderで表示", systemImage: "folder") { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: job.output)]) }
+                    if output.pathExtension.lowercased() == "mp4" {
+                        Button("再生", systemImage: "play.fill") { NSWorkspace.shared.open(output) }
+                    }
+                    Button("Finderで表示", systemImage: "folder") { NSWorkspace.shared.activateFileViewerSelecting(files) }
                 }
             } else if let error = job.error { Text(error).textSelection(.enabled).foregroundStyle(.secondary) }
         }
@@ -449,10 +495,8 @@ struct FileDubbingView: View {
         if panel.runModal() == .OK { subtitles = panel.url }
     }
 
-    private func parseURLTokens(_ raw: String) -> [String] {
-        raw.components(separatedBy: .whitespacesAndNewlines)
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
+    static func parseURLTokens(_ raw: String) -> [String] {
+        raw.matches(of: #/https?://[^\s<>【】]+/#.ignoresCase()).map { String($0.output) }
     }
 
     private func isSubtitleFile(_ url: URL) -> Bool {
@@ -486,8 +530,9 @@ struct FileDubbingView: View {
         let directory = URL(fileURLWithPath: (preferences.outputDirectory as NSString).expandingTildeInPath, isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let isFile = video != nil
-        let name = isFile ? video!.deletingPathExtension().lastPathComponent : "YouTube"
-        let output = directory.appendingPathComponent("\(name)-\(UUID().uuidString.prefix(8)).ja.mp4")
+        let name = isFile ? video!.deletingPathExtension().lastPathComponent : "Video"
+        let kind = preferences.output
+        let output = directory.appendingPathComponent("\(name)-\(UUID().uuidString.prefix(8)).ja.\(kind.fileExtension)")
         let request = FileDubbingRequest(
             video: isFile ? video?.path : nil,
             subtitles: isFile ? subtitles?.path : nil,
@@ -499,7 +544,9 @@ struct FileDubbingView: View {
             allowDownload: true,
             overwrite: false,
             youtubeUrl: isFile ? nil : youtubeURL,
-            youtubeQuality: isFile ? nil : preferences.youtubeQuality
+            youtubeQuality: isFile ? nil : preferences.youtubeQuality,
+            dub: kind.dub,
+            japaneseSubtitles: kind.japaneseSubtitles
         )
         let title = isFile ? video!.lastPathComponent : (youtubeURL ?? name)
         return (request, title)

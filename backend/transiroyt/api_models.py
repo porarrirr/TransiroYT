@@ -21,17 +21,20 @@ class StartFileDubbing(BaseModel):
     steps: int | None = Field(default=None, ge=1, le=32, strict=True)
     allow_download: bool = Field(default=False, strict=True)
     overwrite: bool = Field(default=False, strict=True)
+    # False: Japanese subtitles only (``japanese_subtitles`` srt or track), no dub.
+    dub: bool = Field(default=True, strict=True)
+    japanese_subtitles: Literal["none", "srt", "track"] = "none"
 
     @model_validator(mode="after")
     def input_source(self):
         if self.youtube_url:
             if self.video or self.subtitles:
-                raise ValueError("YouTube URLとローカルファイルは同時に指定できません。")
-            from .youtube_file import youtube_video_id
+                raise ValueError("動画URLとローカルファイルは同時に指定できません。")
+            from .youtube_file import normalize_video_url
             try:
-                youtube_video_id(self.youtube_url)
+                normalize_video_url(self.youtube_url)
             except FileDubbingError as exc:
                 raise ValueError(str(exc)) from exc
         elif not self.video:
-            raise ValueError("動画、またはYouTube URLを指定してください。")
+            raise ValueError("動画ファイル、または動画URLを指定してください。")
         return self

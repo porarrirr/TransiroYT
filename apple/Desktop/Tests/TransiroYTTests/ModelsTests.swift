@@ -158,3 +158,33 @@ import Testing
     #expect(decodedWith.activities?["reference_conversion"]?.model == "IndexTTS-2.5")
     #expect(decodedWith.activities?["translation"]?.model == "Gemma 4 E4B")
 }
+
+@Test func outputChoiceSendsDubAndJapaneseSubtitlesAndOlderPreferencesDub() throws {
+    let old = try JSONDecoder().decode(ProductPreferences.self, from: Data(#"""
+        {"outputDirectory":"~/Downloads/TransiroYT","originalVolume":0,"dubVolume":1,"youtubeQuality":"best"}
+        """#.utf8))
+    #expect(old.output == .dub)
+    var preferences = old
+    preferences.output = .subtitlesSRT
+    #expect((preferences.outputMode, preferences.japaneseSubtitles) == ("subtitles", "srt"))
+    #expect(DubbingOutput(dub: false, japaneseSubtitles: "none") == nil)
+    #expect(DubbingOutput.allCases.map(\.fileExtension) == ["mp4", "mp4", "mp4", "srt", "mp4"])
+    let encoder = JSONEncoder()
+    encoder.keyEncodingStrategy = .convertToSnakeCase
+    let request = FileDubbingRequest(video: "/tmp/in.mp4", output: "/tmp/in.ja.mp4", originalVolume: 0, dubVolume: 1,
+        allowDownload: true, overwrite: false, dub: false, japaneseSubtitles: "track")
+    let body = try JSONSerialization.jsonObject(with: encoder.encode(request)) as! [String: Any]
+    #expect(body["dub"] as? Bool == false && body["japanese_subtitles"] as? String == "track")
+    #expect(request.outputKind == .subtitlesTrack)
+}
+
+@Test func subtitlesOnlyJobDecodesItsOutputs() throws {
+    let decoder = JSONDecoder()
+    decoder.keyDecodingStrategy = .convertFromSnakeCase
+    let job = try decoder.decode(FileDubbingJob.self, from: Data(#"""
+        {"id":"a","state":"running","stage":"translation","fraction":0.5,"message":"","video":"v.mp4","subtitles":"v.srt",
+         "output":"o.mp4","error":null,"summary":null,"speakers":null,"report":null,"dub":true,
+         "japanese_subtitles":"srt","subtitle_file":"o.srt"}
+        """#.utf8))
+    #expect(!job.subtitlesOnly && job.subtitleFile == "o.srt")
+}

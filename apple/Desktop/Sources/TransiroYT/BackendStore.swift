@@ -15,6 +15,7 @@ final class BackendStore: ObservableObject {
     @Published var fileDubbing: FileDubbingStatus?
     @Published var dubbingQueue: [QueuedDubbing] = []
     @Published var submittingDubbing = false
+    @Published var cancellingJobID: String?
     private var automaticNextJobID: String?
     @Published var connected = false
     @Published var serverDetected = false
@@ -243,11 +244,22 @@ final class BackendStore: ObservableObject {
     }
 
     func cancelFileDubbing(_ id: String) async {
+        guard cancellingJobID != id else { return }
+        cancellingJobID = id
         automaticNextJobID = nil
+        defer { cancellingJobID = nil }
         do {
-            let _: FileDubbingReply = try await request("/api/file-dubbing/\(id)", method: "DELETE")
+            let reply: FileDubbingReply = try await request("/api/file-dubbing/\(id)", method: "DELETE")
+            if let job = reply.job, let models = fileDubbing?.models {
+                fileDubbing = FileDubbingStatus(job: job, models: models)
+            }
             await refresh()
-        } catch { errorMessage = error.localizedDescription }
+        } catch {
+            await refresh()
+            if fileDubbing?.job?.running == true {
+                errorMessage = error.localizedDescription
+            }
+        }
     }
 
     func readLogs() {

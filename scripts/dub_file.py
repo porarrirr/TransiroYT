@@ -24,7 +24,7 @@ from transiroyt.logging_utils import configure_logging  # noqa: E402
 from transiroyt.subtitle_files import SubtitleError  # noqa: E402
 from transiroyt.vocal_separation import SeparationUnavailable  # noqa: E402
 from transiroyt.whisper_transcription import WhisperUnavailable  # noqa: E402
-from transiroyt.youtube_file import YOUTUBE_QUALITIES, download_youtube, youtube_video_id  # noqa: E402
+from transiroyt.youtube_file import YOUTUBE_QUALITIES, download_video, youtube_video_id  # noqa: E402
 
 
 def main() -> int:
@@ -91,7 +91,7 @@ def main() -> int:
         if args.youtube_url:
             options.validate(require_inputs=False)
             progress("download", 0, "YouTubeの動画と字幕をダウンロードしています")
-            metadata = await download_youtube(settings, args.youtube_url, video.parent, args.language,
+            metadata = await download_video(settings, args.youtube_url, video.parent, args.language,
                                               quality=args.youtube_quality, progress=download_progress)
             if not metadata["subtitles"]:
                 options.transcribe = True

@@ -18,9 +18,13 @@ def load(monkeypatch):
 def test_runtime_input_changes_reject_reuse_but_product_code_can_change(tmp_path, monkeypatch):
     build = load(monkeypatch)
     import build_dmg
-    monkeypatch.setattr(build_dmg, "capture", lambda *args: "apple/SystemTranscribe.swift\napple/Inference/Package.swift\ndistribution/Runtime.entitlements")
+    monkeypatch.setattr(build_dmg, "capture", lambda *args: (
+        "apple/SystemTranscribe.swift\napple/Inference/Package.swift\n"
+        "distribution/Runtime.entitlements\ndistribution/models.lock.json"
+    ))
     for name in ("uv.lock", "backend/app.py", "apple/Desktop/Sources/View.swift", "apple/SystemTranscribe.swift",
-                 "distribution/Runtime.entitlements", "apple/Inference/Package.swift"):
+                 "distribution/Runtime.entitlements", "distribution/models.lock.json",
+                 "apple/Inference/Package.swift", "scripts/build_dmg.py", "scripts/native_audio/lib.rs"):
         path = tmp_path / name
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text("before")
@@ -29,9 +33,11 @@ def test_runtime_input_changes_reject_reuse_but_product_code_can_change(tmp_path
     runtime.mkdir(parents=True)
     (runtime / "distribution.json").write_text(json.dumps({"channel": "preview"}))
     original = build.runtime_inputs(tmp_path)
-    (runtime / "local-build-inputs.json").write_text(json.dumps(original))
-    (tmp_path / "backend/app.py").write_text("after")
-    (tmp_path / "apple/Desktop/Sources/View.swift").write_text("after")
+    # Include a legacy replaceable entry as recorded by older preview builds.
+    (runtime / "local-build-inputs.json").write_text(json.dumps({**original, "scripts/build_dmg.py": "legacy"}))
+    for name in ("backend/app.py", "apple/Desktop/Sources/View.swift",
+                 "scripts/build_dmg.py", "scripts/native_audio/lib.rs", "distribution/models.lock.json"):
+        (tmp_path / name).write_text("after")
     assert build.validate_base(app, tmp_path) == runtime
     for name in ("uv.lock", "apple/SystemTranscribe.swift", "distribution/Runtime.entitlements", "apple/Inference/Package.swift"):
         path = tmp_path / name
@@ -62,7 +68,9 @@ def test_local_source_sync_removes_retired_code_and_preserves_native_runtime(tmp
         path = runtime / name
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(b"preserve")
-    for name in ("distribution/licenses/models/PLaMo/LICENSE", "distribution/licenses/models.json", "distribution/fallback-models.lock.json", "docs/licenses.md"):
+    for name in ("distribution/licenses/models/PLaMo/LICENSE", "distribution/licenses/models.json",
+                 "distribution/models.lock.json", "distribution/fallback-models.lock.json",
+                 "distribution/THIRD_PARTY_NOTICES.txt", "docs/licenses.md"):
         path = root / name
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text("model terms")
@@ -70,6 +78,8 @@ def test_local_source_sync_removes_retired_code_and_preserves_native_runtime(tmp
     build.copy_sources(runtime, root)
     assert (runtime / "licenses/supplemental/models/PLaMo/LICENSE").read_text() == "model terms"
     assert (runtime / "licenses/supplemental/models.json").read_text() == "model terms"
+    assert (runtime / "models.lock.json").read_text() == "model terms"
+    assert (runtime / "licenses/THIRD_PARTY_NOTICES.txt").read_text() == "model terms"
     assert (runtime / "backend/package/new.py").read_text() == "new"
     assert not (runtime / "backend/old.py").exists()
     assert not list((runtime / "backend").rglob("*.pyc"))

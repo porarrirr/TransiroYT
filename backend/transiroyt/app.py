@@ -181,13 +181,16 @@ def create_app(settings: Settings | None = None, file_dubber_factory=None):
     @app.post("/api/file-dubbing", dependencies=auth, status_code=202)
     async def start_file_dubbing(body: StartFileDubbing):
         options = FileDubbingOptions(
-            video=body.video or "", subtitles=body.subtitles or "", output=body.output,
+            video=body.video or "", subtitles=body.subtitles or "", output=Path(body.output).expanduser(),
             original_volume=body.original_volume, dub_volume=body.dub_volume,
             source_language=body.language, speakers=body.speakers, steps=body.steps,
-            allow_download=body.allow_download)
+            allow_download=body.allow_download, dub=body.dub, japanese_subtitles=body.japanese_subtitles)
         try:
-            if not body.overwrite and Path(body.output).expanduser().exists():
+            if not body.overwrite and options.output.exists():
                 raise FileDubbingError("出力ファイルが既にあります。別の名前を指定してください。")
+            sidecar = options.japanese_subtitle_file
+            if not body.overwrite and sidecar and sidecar != options.output and sidecar.exists():
+                raise FileDubbingError(f"日本語字幕のファイルが既にあります: {sidecar.name}")
             return {"job": file_jobs.start(options, youtube_url=body.youtube_url, youtube_quality=body.youtube_quality,
                                            embedded_subtitles=body.video is not None and body.subtitles is None)}
         except FileDubbingError as exc:

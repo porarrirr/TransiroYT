@@ -5,6 +5,7 @@ import math
 import re
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Literal
 
 from .errors import FileDubbingError
 
@@ -28,6 +29,16 @@ class FileDubbingOptions:
     thumbnail_url: str | None = None
     # No subtitles exist: ``subtitles`` is where the SRT transcribed from the speech is written.
     transcribe: bool = False
+    # False writes Japanese subtitles only: no speaker analysis, synthesis or mix.
+    dub: bool = True
+    # "srt" writes a SubRip file (beside the MP4 when dubbing), "track" a mov_text track in the MP4.
+    japanese_subtitles: Literal["none", "srt", "track"] = "none"
+
+    @property
+    def japanese_subtitle_file(self) -> Path | None:
+        if self.japanese_subtitles != "srt":
+            return None
+        return self.output.with_suffix(".srt") if self.dub else self.output
 
     def validate(self, *, require_inputs=True):
         self.video, self.subtitles = Path(self.video).expanduser(), Path(self.subtitles).expanduser()
@@ -38,10 +49,16 @@ class FileDubbingOptions:
             raise FileDubbingError(f"字幕ファイルが見つかりません: {self.subtitles}")
         if self.subtitles.suffix.lower() != ".srt":
             raise FileDubbingError("字幕はSRT形式（.srt）を指定してください。")
-        if self.output.suffix.lower() != ".mp4":
-            raise FileDubbingError("出力ファイルの拡張子は .mp4 にしてください。")
-        if self.output.resolve() in {self.video.resolve(), self.subtitles.resolve()}:
+        if not self.dub and self.japanese_subtitles == "none":
+            raise FileDubbingError("字幕だけを作成する場合は、日本語字幕の形式（SRTまたは字幕トラック）を指定してください。")
+        expected = ".mp4" if self.dub or self.japanese_subtitles == "track" else ".srt"
+        if self.output.suffix.lower() != expected:
+            raise FileDubbingError(f"出力ファイルの拡張子は {expected} にしてください。")
+        inputs = {self.video.resolve(), self.subtitles.resolve()}
+        if self.output.resolve() in inputs:
             raise FileDubbingError("出力先に入力ファイルを指定することはできません。")
+        if self.japanese_subtitle_file and self.japanese_subtitle_file.resolve() in inputs:
+            raise FileDubbingError("日本語字幕の保存先が入力ファイルと同じです。出力ファイルの名前を変えてください。")
         if not self.output.parent.is_dir():
             raise FileDubbingError(f"出力先のフォルダがありません: {self.output.parent}")
         for name, value in (("吹き替え中の元の声", self.original_volume), ("吹き替え音声", self.dub_volume)):

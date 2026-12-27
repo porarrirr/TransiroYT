@@ -27,6 +27,7 @@ import time
 import wave
 from collections import Counter
 from contextlib import AsyncExitStack
+from dataclasses import replace
 from functools import partial
 from pathlib import Path
 
@@ -37,6 +38,7 @@ from .config import Settings
 from .coreml_tts import CoreMLTTS
 from .dubbing_captions import detect_language, reactions_after, speaker_segments
 from .dubbing_media import (
+    add_subtitle_track,
     extract_audio,
     mux,
     place_segments,
@@ -57,6 +59,7 @@ from .dubbing_translation import (
 from .errors import FileDubbingError
 from .gemma_audio import GemmaAudio
 from .japanese_reading import align_latin_spellings
+from .japanese_subtitles import subtitle_cues
 from .mobile_workers import TTS_IDENTITY
 from .process import ProcessError, run_process
 from .reference_conversion import (
@@ -74,6 +77,7 @@ from .speaker_diarization import (
     EmbeddingWorker,
     SpeakerDiarizer,
     SpeakerLine,
+    caption_lines,
 )
 from .speech_check import (
     SPEECH_ACCEPT_RATIO,
@@ -295,6 +299,8 @@ class FileDubber:
         self._translation_done = 0
         self._translation_total = 0
         self._translation_model = None
+        self._shortening_model = None
+        self._active_router_task = "translation"
         self._used_translation_models = []
         self._language_model = None
         self._duration = None
@@ -303,6 +309,8 @@ class FileDubber:
         # Caption annotations that are not voiced: reactions, sounds (subtitle_files).
         self._events = []
         self._subtitle_source = "subtitle file"
+        # What was written for options.japanese_subtitles, for the report.
+        self._japanese_subtitles = None
 
     @property
     def title(self):
@@ -321,15 +329,25 @@ class FileDubber:
             if model != self._language_model:
                 self._language_model = model
                 self.progress("prepare", 0.6, f"{model}で字幕の言語を判定しています", model=model)
-        elif task in ("translation", "shortening") and self._translation_active:
+        elif task == "translation" and self._translation_active:
             if model not in self._used_translation_models:
                 self._used_translation_models.append(model)
-            if model != self._translation_model:
+            if model != self._translation_model or self._active_router_task != "translation":
                 self._translation_model = model
+                self._active_router_task = "translation"
                 done, total = self._translation_done, self._translation_total
                 fraction = done / total if total else 0.0
-                verb = "短縮・翻訳" if task == "shortening" else "翻訳"
-                self.progress("translation", fraction, f"{model}で字幕を{verb}しています（{done}/{total}区間完了）", model=model)
+                self.progress("translation", fraction, f"{model}で字幕を翻訳しています（{done}/{total}区間完了）", model=model)
+        elif task == "shortening" and self._translation_active:
+            badge = f"{model}（訳文の短縮）"
+            if badge not in self._used_translation_models:
+                self._used_translation_models.append(badge)
+            if model != self._shortening_model or self._active_router_task != "shortening":
+                self._shortening_model = model
+                self._active_router_task = "shortening"
+                done, total = self._translation_done, self._translation_total
+                fraction = done / total if total else 0.0
+                self.progress("translation", fraction, f"{model}で長い訳文を短縮しています（{done}/{total}区間完了）", model=badge)
 
     def _synthesis_model_label(self, *, verifying: bool) -> str:
         base = "Irodori-TTS (PyTorch)" if sys.platform == "win32" else "Irodori-TTS (Core ML)"
@@ -405,11 +423,12 @@ class FileDubber:
                 # IndexTTS-2.5 is started on the first reference and stopped
                 # after the last; this also stops it if the job ends mid-conversion.
                 resources.push_async_callback(self._close_reference_converter)
-                # The picture does not depend on the dub: converting it overlaps
-                # separation, speaker analysis and synthesis instead of the final mux.
-                converted = options.output.with_name(f".{options.output.stem}.video.mp4")
-                self._picture = asyncio.create_task(playable_video(options.video, converted))
-                resources.push_async_callback(self._discard_picture, converted)
+                if options.dub or options.japanese_subtitles == "track":
+                    # The picture does not depend on the dub: converting it overlaps
+                    # separation, speaker analysis and synthesis instead of the final mux.
+                    converted = options.output.with_name(f".{options.output.stem}.video.mp4")
+                    self._picture = asyncio.create_task(playable_video(options.video, converted))
+                    resources.push_async_callback(self._discard_picture, converted)
                 if owns_gemma:
                     resources.push_async_callback(gemma.close)
                 try:
@@ -429,6 +448,9 @@ class FileDubber:
                     if not cues:
                         raise FileDubbingError("SRTに発話の字幕がありません。")
                     work = await self._work_directory(hashlib.sha256(text.encode()).hexdigest())
+                    if not options.dub:
+                        language = await self._subtitle_language(gemma, cues, work, language)
+                        return await self._subtitles_only(gemma, media, cues, language, work, started)
                     # An existing generation directory may be a completely cached
                     # export. Only a fresh work area starts models speculatively.
                     fresh = not (work / "clips").exists()
@@ -451,24 +473,7 @@ class FileDubber:
                     await extract_audio(vocals, analysis_path, ANALYSIS_RATE)
                     await extract_audio(vocals, speech_path, SAMPLE_RATE)
                     analysis = AnalysisAudio(analysis_path)
-                    if language == "auto":
-                        language_cache = work / "language.json"
-                        try:
-                            saved = json.loads(language_cache.read_text()) if language_cache.is_file() else {}
-                        except (OSError, ValueError):
-                            saved = {}
-                        if (isinstance(saved, dict) and saved.get("model") == self.text_identity
-                                and saved.get("version") == "subtitle-language-v3"
-                                and LANGUAGE_CODE.fullmatch(str(saved.get("language", "")))):
-                            language = saved["language"]
-                        else:
-                            chain = self.task_router.config.chain("language") if self.task_router else []
-                            lang_model = self.task_router.model_label(chain[0]) if chain else "Gemma 4 E4B"
-                            self._language_model = lang_model
-                            self.progress("prepare", 0.6, f"{lang_model}で字幕の言語を判定しています", model=lang_model)
-                            language = await detect_language(self.task_router.text('language') if self.task_router else gemma, cues)
-                            _write_json(language_cache, {"model": self.text_identity, "version": "subtitle-language-v3",
-                                                         "language": language})
+                    language = await self._subtitle_language(gemma, cues, work, language)
                     speakers = await self._speakers(gemma, cues, analysis, speech_path, work, language=language)
                     return await self._dub(gemma, media, language, speakers, work, started, analysis, speech_path)
                 finally:
@@ -481,6 +486,100 @@ class FileDubber:
                     await asyncio.gather(*(t for t in preparations if t is not None), return_exceptions=True)
         finally:
             self.tts, self.transcriber = original_tts, original_transcriber
+
+    async def _subtitle_language(self, gemma, cues, work, language: str) -> str:
+        if language != "auto":
+            return language
+        language_cache = work / "language.json"
+        try:
+            saved = json.loads(language_cache.read_text()) if language_cache.is_file() else {}
+        except (OSError, ValueError):
+            saved = {}
+        if (isinstance(saved, dict) and saved.get("model") == self.text_identity
+                and saved.get("version") == "subtitle-language-v3"
+                and LANGUAGE_CODE.fullmatch(str(saved.get("language", "")))):
+            return saved["language"]
+        chain = self.task_router.config.chain("language") if self.task_router else []
+        lang_model = self.task_router.model_label(chain[0]) if chain else "Gemma 4 E4B"
+        self._language_model = lang_model
+        self.progress("prepare", 0.6, f"{lang_model}で字幕の言語を判定しています", model=lang_model)
+        language = await detect_language(self.task_router.text('language') if self.task_router else gemma, cues)
+        _write_json(language_cache, {"model": self.text_identity, "version": "subtitle-language-v3",
+                                     "language": language})
+        return language
+
+    async def _subtitles_only(self, gemma, media, cues, language, work, started) -> dict:
+        """Translate the caption sentences into Japanese subtitles; no speakers, voices or mix.
+
+        Without speaker analysis the turns come from the caption markers alone,
+        so the translator sees no speaker labels. Each sentence keeps its own
+        caption times instead of being joined into a line long enough to dub.
+        """
+        options = self.options
+        segments, owners = self._segments(caption_lines(cues), join_short=False)
+        prepare_speech_limits(segments, media["duration"])
+        await self._translate(gemma, segments, owners, language, work)
+        for segment in segments:
+            if segment.text:
+                segment.state = "ready"
+        self.progress("mix", 0.0, "日本語字幕を書き出しています",
+                      model="FFmpeg" if options.japanese_subtitles == "track" else "")
+        japanese = await self._japanese_subtitle_cues(gemma, segments, owners, language, media["duration"], work)
+        if options.japanese_subtitles == "track":
+            track = work / "japanese-subtitles.srt"
+            track.write_text(format_srt(japanese), encoding="utf-8")
+            await add_subtitle_track(options.video, await self._picture, track, options.output, media["audio_codec"])
+        else:
+            options.output.write_text(format_srt(japanese), encoding="utf-8")
+        ready = sum(segment.state == "ready" for segment in segments)
+        report = {
+            "version": PIPELINE_VERSION, "mode": "subtitles", "video": str(options.video),
+            "subtitles": str(options.subtitles), "output": str(options.output),
+            "subtitle_source": self._subtitle_source, "duration": media["duration"], "source_language": language,
+            "translator": self._translator(gemma).identity,
+            "translation_attribution": self._translation_attribution(language),
+            "title": self.title, "uploader": options.uploader, "thumbnail_url": options.thumbnail_url,
+            "japanese_subtitles": self._japanese_subtitles, "speakers": {},
+            "segments": [{**segment.public(), "translation_check": self._translation_checks.get(segment.index)}
+                         for segment in segments],
+            "summary": {"segments": len(segments), "ready": ready, "skipped": len(segments) - ready,
+                        "elapsed_seconds": round(time.monotonic() - started, 1)},
+        }
+        _write_json(options.output.with_suffix(".dubbing.json"), report)
+        logger.info("file subtitles finished segments=%d translated=%d cues=%d format=%s elapsed=%.0fs",
+                    len(segments), ready, len(japanese), options.japanese_subtitles,
+                    report["summary"]["elapsed_seconds"])
+        self.progress("done", 1.0, "完了しました", model="")
+        return report
+
+    async def _japanese_subtitle_cues(self, gemma, segments, owners, language, duration, work):
+        """Subtitles of every translated line, including the lines left in the original voice.
+
+        A dubbed line is shown while its dub plays; other lines on their source
+        time. A line with no speaker reference was skipped before translation:
+        it is translated here, on the cache the dub used. A line whose
+        translation failed has no subtitle; its source text is not shown instead.
+        """
+        copies = [replace(segment, state="pending" if not segment.text
+                          and segment.skip_reason != "translation_failed" else "skipped")
+                  for segment in segments]
+        await self._translate(gemma, copies, owners, language, work, show_progress=False)
+        lines = [(*((segment.speech_start, segment.speech_end) if segment.state == "ready"
+                    else (segment.start, segment.end)), copy.text)
+                 for segment, copy in zip(segments, copies, strict=True) if copy.text]
+        cues = subtitle_cues(lines, duration)
+        if not cues:
+            raise FileDubbingError("日本語字幕にできる訳文がありません。レポートの各区間の翻訳結果を確認してください。")
+        file = self.options.japanese_subtitle_file
+        self._japanese_subtitles = {"format": self.options.japanese_subtitles,
+                                    "file": str(file) if file else None, "cues": len(cues),
+                                    "lines": len(lines), "untranslated_lines": len(segments) - len(lines)}
+        return cues
+
+    def _translation_attribution(self, language):
+        return ("Built with PLaMo; PLaMoによる翻訳を含む場合があります"
+                if self.task_router and "plamo" in self.task_router.config.translation_chain(language)
+                else None)
 
     async def _transcribe_speech(self, separator, duration: float) -> str:
         """Write the SRT from the speech; return the source language.
@@ -727,9 +826,9 @@ class FileDubber:
             await converter.close()
 
     @staticmethod
-    def _segments(lines):
+    def _segments(lines, *, join_short=True):
         segments, owners = [], []
-        for speaker, sentence in speaker_segments(lines):
+        for speaker, sentence in speaker_segments(lines, join_short=join_short):
             segment = Segment(len(segments), sentence.start, sentence.end, sentence.text)
             segment.boundary_before = sentence.boundary_before
             segments.append(segment)
@@ -859,8 +958,16 @@ class FileDubber:
         place_segments(ready, work, dub_track, media["duration"])
         write_speech_gain(ready, speech_gain, media["duration"], options.original_volume)
         vocals, background = self._separated
+        japanese = (None if options.japanese_subtitles == "none" else
+                    await self._japanese_subtitle_cues(gemma, segments, owners, language, media["duration"], work))
+        track = None
+        if options.japanese_subtitles == "track":
+            track = work / "japanese-subtitles.srt"
+            track.write_text(format_srt(japanese), encoding="utf-8")
         await mux(await self._picture, dub_track, options.output, options.dub_volume, media["channels"],
-                  vocals=vocals, background=background, speech_gain=speech_gain)
+                  vocals=vocals, background=background, speech_gain=speech_gain, subtitles=track)
+        if options.japanese_subtitle_file:
+            options.japanese_subtitle_file.write_text(format_srt(japanese), encoding="utf-8")
         report = self._report(gemma, media, language, steps, speakers, segments, owners, started)
         _write_json(options.output.with_suffix(".dubbing.json"), report)
         logger.info("file dubbing finished segments=%d ready=%d skipped=%s elapsed=%.0fs", len(segments), len(ready),
@@ -950,11 +1057,13 @@ class FileDubber:
             await asyncio.gather(references, return_exceptions=True)
 
     def _translator(self, gemma):
+        condense = bool(self.options.dub)
         if self.task_router and self.translator is None:
             from .task_routing import TaskDubbingTranslator
-            self.translator = TaskDubbingTranslator(self.task_router, title=self.title, mora_per_second=MORA_PER_SECOND)
-        return self.translator or GemmaDubbingTranslator(gemma, title=self.title,
-                                                         mora_per_second=MORA_PER_SECOND)
+            self.translator = TaskDubbingTranslator(
+                self.task_router, title=self.title, mora_per_second=MORA_PER_SECOND, condense=condense)
+        return self.translator or GemmaDubbingTranslator(
+            gemma, title=self.title, mora_per_second=MORA_PER_SECOND, condense=condense)
 
     async def _translate(self, gemma, segments, owners, language, work, *, on_translated=None, show_progress=True):
         """Batches of consecutive lines with surrounding source context and time budgets.
@@ -982,6 +1091,8 @@ class FileDubber:
             self._translation_done = 0
             self._translation_total = len(pending)
             self._translation_model = initial_model
+            self._shortening_model = None
+            self._active_router_task = "translation"
             self._used_translation_models = []
             self.progress("translation", 0.0, f"{initial_model}で字幕を翻訳しています（0/{len(pending)}区間完了）",
                           model=initial_model)
@@ -1053,6 +1164,7 @@ class FileDubber:
             done += len(batch)
             if show_progress:
                 self._translation_done = done
+                self._active_router_task = "translation"
                 active_model = self._translation_model or initial_model
                 self.progress("translation", done / len(pending),
                               f"{active_model}で字幕を翻訳しています（{done}/{len(pending)}区間完了）",
@@ -1375,9 +1487,8 @@ class FileDubber:
             "volumes": {"original_speech_under_dub": self.options.original_volume,
                         "background": 1.0, "dub": self.options.dub_volume},
             "steps": steps, "synthesis_model": TTS_IDENTITY, "translator": self._translator(gemma).identity,
-            "translation_attribution": ("Built with PLaMo; PLaMoによる翻訳を含む場合があります"
-                                        if self.task_router and "plamo" in self.task_router.config.translation_chain(language)
-                                        else None),
+            "translation_attribution": self._translation_attribution(language),
+            "mode": "dub", "japanese_subtitles": self._japanese_subtitles,
             "title": self.title, "uploader": self.options.uploader,
             "thumbnail_url": self.options.thumbnail_url,
             "separation_model": f"{SEPARATION_IDENTITY} (speech / background)",

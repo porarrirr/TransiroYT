@@ -134,6 +134,17 @@ def model_cache(settings) -> Path:
     return settings.data / "models/huggingface"
 
 
+def _resource_cached(settings, spec) -> bool:
+    if not spec:
+        return False
+    from huggingface_hub import try_to_load_from_cache
+
+    repo, revision, filenames = spec
+    cache = model_cache(settings)
+    return all(isinstance(try_to_load_from_cache(repo, name, cache_dir=cache, revision=revision), str)
+               for name in filenames)
+
+
 def model_file(settings, *, download: bool, model: TextModel = GEMMA, draft=False) -> Path:
     """Resolve the pinned text model (or its speculative draft) without removing older model caches."""
     from huggingface_hub import hf_hub_download
@@ -212,8 +223,9 @@ class GemmaAudio:
             return
         binary = llama_server_binary()
         if self.allow_download and self.download_progress:
-            from .model_downloads import download_model
-            await download_model(self.settings, self.download_resource, self.download_progress)
+            from .model_downloads import SPECS, download_model
+            if not await asyncio.to_thread(_resource_cached, self.settings, SPECS.get(self.download_resource)):
+                await download_model(self.settings, self.download_resource, self.download_progress)
         download = self.allow_download and not self.download_progress
         model = await asyncio.to_thread(model_file, self.settings, download=download, model=self.model)
         draft = (await asyncio.to_thread(model_file, self.settings, download=download, model=self.model, draft=True)

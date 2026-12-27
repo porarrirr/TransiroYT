@@ -98,14 +98,15 @@ def _not_a_translation(text, source):
 
 
 class GemmaDubbingTranslator:
-    def __init__(self, gemma, *, title: str | None, mora_per_second: float):
-        self.gemma, self.title, self.rate = gemma, title, mora_per_second
+    def __init__(self, gemma, *, title: str | None, mora_per_second: float, condense: bool = True):
+        self.gemma, self.title, self.rate, self.condense = gemma, title, mora_per_second, condense
         # What happened to each line by key (copied, condensed, failed), for the job report.
         self.checks: dict[int, dict] = {}
 
     @property
     def identity(self):
-        return f"{self.gemma.model.identity}:{VERSION}:{self.rate}"
+        budget = self.rate if self.condense else "uncondensed"
+        return f"{self.gemma.model.identity}:{VERSION}:{budget}"
 
     def _target(self, item):
         """Characters the line may have: its morae, as Japanese dubbing runs about 1.06 morae a character.
@@ -118,6 +119,8 @@ class GemmaDubbingTranslator:
         return max(2, round(words * self.rate))
 
     def _line(self, item):
+        if not self.condense:
+            return f"T{item.key} [{item.speaker or '?'}]: {with_events(item.source, item.after)}"
         return (f"T{item.key} [{item.speaker or '?'}] ({item.seconds:.1f}秒以内・{self._target(item)}文字以内): "
                 f"{with_events(item.source, item.after)}")
 
@@ -160,6 +163,8 @@ class GemmaDubbingTranslator:
                 # Read aloud, a copy would voice the source language or the prompt.
                 del result[item.key]
                 self.checks[item.key] = {"copied_source": True}
+        if not self.condense:
+            return
         for _ in range(CONDENSE_ROUNDS):
             long = [item for item in items if item.key in result
                     and natural_seconds(result[item.key], self.rate) > item.seconds * CONDENSE_TEMPO]
@@ -220,12 +225,16 @@ class GemmaDubbingTranslator:
 
     async def _request(self, language, items, before, after, *, note=""):
         title = f"「{self.title}」" if self.title else ""
+        length_rule = (
+            "- 指定秒数で無理なく読める長さにする（指定の文字数以内）。長すぎるときは言い回しを簡潔にし、内容は削らない。\n"
+            if self.condense else "- 字幕として自然に読める簡潔な言い回しにし、内容は削らない。\n"
+        )
         prompt = (
             f"あなたは動画{title}の日本語吹き替え台本の翻訳者です。言語コード{language}の各台詞Tを、"
             "吹き替え声優がそのまま読み上げる自然な話し言葉の日本語に訳してください。[S1]等は話者です。\n"
             "- 意味・主張・数値・否定・冗談のオチを省かない。要約や説明の追加をしない。\n"
-            "- 指定秒数で無理なく読める長さにする（指定の文字数以内）。長すぎるときは言い回しを簡潔にし、内容は削らない。\n"
-            "- 英語の語順や言い直し・フィラーを直訳せず、論点と因果関係が一度聞いて分かる短い日本語の文にする。意味のある反復は保つ。\n"
+            + length_rule
+            + "- 英語の語順や言い直し・フィラーを直訳せず、論点と因果関係が一度聞いて分かる短い日本語の文にする。意味のある反復は保つ。\n"
             "- 専門用語は文脈上の意味で訳す（例: attack surface→攻撃対象、software stack→ソフトウェアの構成）。抽象語の逐語訳で意味を曖昧にしない。\n"
             "- 台詞が文の途中で切れていても、前後の流れに沿った自然な断片として訳し、内容を補わない。\n"
             "- 英字の固有名詞・略語・記号はカタカナや読み方で書く（例: Connect Four→コネクトフォー、D8→ディーはち）。\n"

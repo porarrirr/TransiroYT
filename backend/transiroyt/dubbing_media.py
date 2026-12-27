@@ -31,7 +31,8 @@ async def probe(video: Path) -> dict:
     if duration <= 0:
         raise FileDubbingError("動画の長さを取得できません。")
     audio = next(s for s in streams if s.get("codec_type") == "audio")
-    return {"duration": duration, "channels": int(audio.get("channels") or 2)}
+    return {"duration": duration, "channels": int(audio.get("channels") or 2), "audio_codec": audio.get("codec_name"),
+            "subtitle_tracks": sum(s.get("codec_type") == "subtitle" for s in streams)}
 
 
 async def extract_audio(video: Path, target: Path, rate: int):
@@ -184,13 +185,42 @@ async def playable_video(video: Path, target: Path) -> Path:
     return target
 
 
+# Japanese mov_text track: QuickTime and the other Mac players list it under their subtitle menu.
+SUBTITLE_TRACK_ARGS = ["-c:s", "mov_text", "-metadata:s:s:0", "language=jpn", "-metadata:s:s:0", "title=日本語",
+                       "-disposition:s:0", "default"]
+
+
+async def _finish(temporary: Path, output: Path, *, subtitles: bool):
+    """Replace ``output`` only after its tracks (and the requested subtitle track) are found."""
+    media = await probe(temporary)
+    if subtitles and media["subtitle_tracks"] != 1:
+        raise FileDubbingError("書き出した動画に日本語字幕トラックがありません。")
+    temporary.replace(output)
+
+
+async def add_subtitle_track(source: Path, picture: Path, subtitles: Path, output: Path, audio_codec: str | None):
+    """The original video and soundtrack with a Japanese subtitle track (no dub)."""
+    temporary = output.with_name(f".{output.stem}.partial.mp4")
+    audio_args = ["-c:a", "copy"] if audio_codec == "aac" else ["-c:a", "aac", "-b:a", "192k"]
+    try:
+        await run_process("ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
+                          "-i", str(picture), "-i", str(source), "-i", str(subtitles),
+                          "-map", "0:v:0", "-map", "1:a:0", "-map", "2:s:0", *await video_output_args(picture),
+                          *audio_args, *SUBTITLE_TRACK_ARGS, "-map_metadata", "1", "-movflags", "+faststart",
+                          str(temporary), timeout=7200)
+        await _finish(temporary, output, subtitles=True)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
 async def mux(video: Path, dub_track: Path, output: Path, dub_volume: float, channels: int = 2, *,
-              vocals: Path, background: Path, speech_gain: Path):
+              vocals: Path, background: Path, speech_gain: Path, subtitles: Path | None = None):
     """Write desktop-playable video; background + gained original speech + dub.
 
     background + vocals is the original soundtrack, so outside dubbed lines the
     original plays unchanged. A mono original stays mono. Otherwise the mono dub
-    is placed at unity gain in both channels.
+    is placed at unity gain in both channels. ``subtitles`` (SRT) becomes a
+    Japanese subtitle track.
     """
     temporary = output.with_name(f".{output.stem}.partial.mp4")
     video_args = await video_output_args(video)
@@ -205,13 +235,14 @@ async def mux(video: Path, dub_track: Path, output: Path, dub_volume: float, cha
            f"[4:a]aresample={SAMPLE_RATE},{mono_to_layout},volume={dub_volume:.4f}[dub];"
            "[background][original][dub]amix=inputs=3:normalize=0:duration=first,"
            "alimiter=limit=0.95:latency=1[mixed]")
+    subtitle_input = ["-i", str(subtitles)] if subtitles else []
+    subtitle_output = ["-map", "5:s:0", *SUBTITLE_TRACK_ARGS] if subtitles else []
     try:
         await run_process("ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
                           "-i", str(video), "-i", str(background), "-i", str(vocals), "-i", str(speech_gain),
-                          "-i", str(dub_track), "-filter_complex", mix,
+                          "-i", str(dub_track), *subtitle_input, "-filter_complex", mix,
                           "-map", "0:v:0", "-map", "[mixed]", *video_args, "-c:a", "aac", "-b:a", "192k",
-                          "-map_metadata", "0", "-movflags", "+faststart", str(temporary), timeout=7200)
-        await probe(temporary)
-        temporary.replace(output)
+                          *subtitle_output, "-map_metadata", "0", "-movflags", "+faststart", str(temporary), timeout=7200)
+        await _finish(temporary, output, subtitles=subtitles is not None)
     finally:
         temporary.unlink(missing_ok=True)

@@ -18,9 +18,11 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
 import tomllib
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -28,7 +30,7 @@ VERSION = "0.5.2"
 DMG_FORMAT = "ULMO"
 BUILD = ROOT / ".local/distribution-build"
 OUTPUT = ROOT / "dist"
-MACHO = {b"\xcf\xfa\xed\xfe", b"\xce\xfa\xed\xfe", b"\xca\xfe\xba\xbe", b"\xbe\xba\xfe\xca"}
+MACHO = {b"\xcf\xfa\xed\fe", b"\xce\xfa\xed\fe", b"\xca\xfe\xba\xbe", b"\xbe\xba\xfe\xca"}
 
 
 def run(*args, **kwargs):
@@ -104,7 +106,8 @@ def compile_bytecode(python, runtime, *paths):
     # Use each bundled interpreter's own bytecode format, before signing. Hash
     # validation survives copying/moving the app and rejects stale source code.
     # Keep source files, and omit developer/staging paths from code objects.
-    run(python, "-I", "-B", "-m", "compileall", "-q", "-j", "1",
+    workers = "0" if any(Path(path).name == "lib" for path in paths) else "1"
+    run(python, "-I", "-B", "-m", "compileall", "-q", "-j", workers,
         "--invalidation-mode", "checked-hash", "-s", runtime, "-p", "TransiroYT/Runtime",
         *paths)
 
@@ -353,11 +356,17 @@ def inventory(runtime):
 
 def sign(paths, identity, *, timestamp):
     paths = list(paths)
-    for index, path in enumerate(paths):
-        args = ["codesign", "--force", "--sign", identity]
-        if identity != "-":
-            args += ["--timestamp" if timestamp else "--timestamp=none",
-                     "--options", "runtime", "--entitlements", str(ROOT / "distribution/Runtime.entitlements")]
+    if not paths:
+        return
+    args = ["codesign", "--force", "--sign", identity]
+    if identity != "-":
+        args += ["--timestamp" if timestamp else "--timestamp=none",
+                 "--options", "runtime", "--entitlements", str(ROOT / "distribution/Runtime.entitlements")]
+    completed = 0
+    lock = threading.Lock()
+
+    def sign_one(path):
+        nonlocal completed
         for attempt in range(3):
             try:
                 run(*args, path, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
@@ -373,10 +382,22 @@ def sign(paths, identity, *, timestamp):
                                            and path.is_file() and os.access(path, os.W_OK))
                 if not transient or attempt == 2:
                     raise RuntimeError(f"署名に失敗しました: {path}\n{error.strip()}") from exc
-                print(f"署名を再試行します ({attempt + 1}/2): {path.name}\n{error.strip()}", flush=True)
+                with lock:
+                    print(f"署名を再試行します ({attempt + 1}/2): {path.name}\n{error.strip()}", flush=True)
                 time.sleep(attempt + 1)
-        if len(paths) > 1 and ((index + 1) % 25 == 0 or index + 1 == len(paths)):
-            print(f"署名: {index + 1}/{len(paths)}", flush=True)
+        if len(paths) > 1:
+            with lock:
+                completed += 1
+                if completed % 25 == 0 or completed == len(paths):
+                    print(f"署名: {completed}/{len(paths)}", flush=True)
+
+    if len(paths) == 1:
+        sign_one(paths[0])
+        return
+    # Cap concurrency when talking to Apple's timestamp authority.
+    workers = 4 if timestamp else min(8, os.cpu_count() or 4)
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        list(pool.map(sign_one, paths))
 
 
 def signature_authority(path):
@@ -445,17 +466,30 @@ def notarize_dmg(dmg, identity, profile, *, submission_id=None, timeout="20m"):
     return submission
 
 
+# Inputs rebuilt or replaced directly by build_local_app.py during a local preview update.
+LOCAL_REPLACEABLE_INPUTS = {
+    "scripts/build_dmg.py", "scripts/build_desktop.sh",
+    "scripts/build_native_audio.py", "scripts/native_audio/lib.rs",
+    "distribution/models.lock.json", "distribution/fallback-models.lock.json",
+    "distribution/THIRD_PARTY_NOTICES.txt", "distribution/licenses/models.json",
+}
+
+
+def is_local_replaceable(name):
+    return name in LOCAL_REPLACEABLE_INPUTS or name.startswith("distribution/licenses/models/")
+
+
 def runtime_inputs(root=ROOT):
     """Inputs requiring fresh native/Python dependencies rather than a code update."""
     names = {"uv.lock", "pyproject.toml", "requirements-tts-mac.txt",
              "apple/Desktop/Package.swift", "apple/Desktop/Package.resolved",
-             "scripts/build_dmg.py", "scripts/build_consumer_tools.sh", "scripts/distribution_licenses.py",
+             "scripts/build_consumer_tools.sh", "scripts/distribution_licenses.py",
              "scripts/build_coreml.sh", "scripts/build_system_transcription.sh",
-             "scripts/build_sparkle.py", "scripts/build_desktop.sh", "scripts/setup.sh",
-             "scripts/build_native_audio.py", "scripts/native_audio/lib.rs"}
-    names.update(capture("git", "-C", root, "ls-files", "--cached", "--others", "--exclude-standard", "--",
-                         "distribution", "apple/Inference",
-                         "apple/SystemTranscribe.swift", "apple/Mobile/Notices").splitlines())
+             "scripts/build_sparkle.py", "scripts/setup.sh"}
+    names.update(name for name in capture("git", "-C", root, "ls-files", "--cached", "--others", "--exclude-standard", "--",
+                                          "distribution", "apple/Inference",
+                                          "apple/SystemTranscribe.swift", "apple/Mobile/Notices").splitlines()
+                 if not is_local_replaceable(name))
     for project in ("Irodori-TTS", "index-tts"):
         names.update(f"third_party/{project}/{name}" for name in ("uv.lock", "pyproject.toml", "requirements.txt"))
     return {name: hashlib.sha256((root / name).read_bytes()).hexdigest() if (root / name).is_file() else None

@@ -288,10 +288,10 @@ class TaskRouter:
 
 
 class TaskDubbingTranslator(GemmaDubbingTranslator):
-    def __init__(self, router, **options):
-        super().__init__(router.text('translation'), **options)
+    def __init__(self, router, *, condense: bool = True, **options):
+        super().__init__(router.text('translation'), condense=condense, **options)
         self.router = router
-        self.shortener = router.shortening_translator(**options)
+        self.shortener = router.shortening_translator(**options) if condense else None
 
     @property
     def identity(self):
@@ -303,12 +303,15 @@ class TaskDubbingTranslator(GemmaDubbingTranslator):
             translator = AnonymousDubbingTranslator(self.gemma, provider=provider,
                                                      sarashina_key=self.router.sarashina_key,
                                                      requests=self.router.sarashina_requests,
-                                                     title=self.title, mora_per_second=self.rate)
+                                                     title=self.title, mora_per_second=self.rate,
+                                                     condense=self.condense)
         elif provider == 'plamo':
-            translator = PlamoDubbingTranslator(self.router.plamo, title=self.title, mora_per_second=self.rate)
+            translator = PlamoDubbingTranslator(self.router.plamo, title=self.title, mora_per_second=self.rate,
+                                                condense=self.condense)
         else:
             translator = GemmaDubbingTranslator(self.router.client(provider),
-                                                 title=self.title, mora_per_second=self.rate)
+                                                 title=self.title, mora_per_second=self.rate,
+                                                 condense=self.condense)
         return await translator._request(language, items, before, after, note=note)
 
     async def _request(self, language, items, before, after, *, note=''):

@@ -13,6 +13,8 @@ from transiroyt.dubbing_options import FileDubbingOptions
 from transiroyt.errors import FileDubbingError
 from transiroyt.subtitle_files import parse_srt
 
+BILIBILI_SHARE = "【华为星芒OSTA O1 Pro上手 新品牌阔直板给几分？-ビリビリ】 https://b23.tv/0GI8fRe　"
+
 
 @pytest.mark.parametrize("url", ["https://youtu.be/abcdefghijk?t=2", "https://www.youtube.com/watch?v=abcdefghijk&list=123",
                                  "https://m.youtube.com/shorts/abcdefghijk", "https://youtube.com/embed/abcdefghijk"])
@@ -22,7 +24,9 @@ def test_video_url(url):
 
 @pytest.mark.parametrize("url", ["file:///tmp/video", "https://youtube.com.evil.com/watch?v=abcdefghijk",
                                  "https://youtube.com/playlist?list=abc", "https://youtu.be/abc",
-                                 "https://user@youtube.com/watch?v=abcdefghijk", "https://youtube.com:443/watch?v=abcdefghijk"])
+                                 "https://user@youtube.com/watch?v=abcdefghijk", "https://youtube.com:443/watch?v=abcdefghijk",
+                                 "https://bilibili.com.evil.invalid/video/BV1aysM6rEPf",
+                                 "https://www.bilibili.com/list/123", "https://b23.tv/"])
 def test_invalid_url_rejected_by_api(url):
     with pytest.raises(ValidationError):
         StartFileDubbing(youtube_url=url, output="out.mp4")
@@ -66,7 +70,7 @@ def test_download_original_captions_before_video(tmp_path, monkeypatch):
             (tmp_path / "source.mp4").write_bytes(b"video")
 
     monkeypatch.setattr(yt_dlp, "YoutubeDL", YDL)
-    result = youtube_file.download_once(Settings(cookies_browser="chrome"), "abcdefghijk", tmp_path, "auto")
+    result = youtube_file.download_once(Settings(cookies_browser="chrome"), "https://www.youtube.com/watch?v=abcdefghijk", tmp_path, "auto")
     assert calls == ["captions", "video"] and result["language"] == "en"
     assert result["uploader"] == "Test Channel"
     assert result["thumbnail_url"] == "https://i.ytimg.com/vi/abcdefghijk/hqdefault.jpg"
@@ -74,13 +78,15 @@ def test_download_original_captions_before_video(tmp_path, monkeypatch):
     assert (cue.start, cue.end, cue.text) == (1.234, 3.234, "Hello & hi")
 
 
-async def test_youtube_api_download_then_dub_and_cancel(tmp_path, monkeypatch):
+@pytest.mark.parametrize("source", ["https://youtu.be/abcdefghijk", BILIBILI_SHARE])
+async def test_video_url_api_download_then_dub_and_cancel(tmp_path, monkeypatch, source):
     from transiroyt.app import create_app
 
     entered, release = asyncio.Event(), asyncio.Event()
     seen = []
 
     async def download(settings, url, directory, language, *, quality="best", progress=None):
+        assert url == source
         assert quality == "720"
         entered.set()
         await release.wait()
@@ -96,12 +102,12 @@ async def test_youtube_api_download_then_dub_and_cancel(tmp_path, monkeypatch):
         async def run(self):
             return {"summary": {"ready": 1, "segments": 1, "skipped": 0}, "speakers": {}}
 
-    monkeypatch.setattr(file_jobs, "download_youtube", download)
+    monkeypatch.setattr(file_jobs, "download_video", download)
     app = create_app(Settings(data=tmp_path / "data", token="t"), file_dubber_factory=Dubber)
     async with app.router.lifespan_context(app):
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1",
                                     headers={"Authorization": "Bearer t"}) as client:
-            body = {"youtube_url": "https://youtu.be/abcdefghijk", "output": str(tmp_path / "out.mp4"),
+            body = {"youtube_url": source, "output": str(tmp_path / "out.mp4"),
                     "original_volume": 0.4, "dub_volume": 1.3, "speakers": 2, "youtube_quality": "720"}
             reply = await client.post("/api/file-dubbing", json=body)
             assert reply.status_code == 202
@@ -124,10 +130,51 @@ async def test_youtube_api_download_then_dub_and_cancel(tmp_path, monkeypatch):
             assert cancelled["state"] == "cancelled" and len(seen) == 1
 
 
+@pytest.mark.parametrize("destination", [
+    "https://www.bilibili.com/video/BV1aysM6rEPf?p=2&share_source=COPY",
+    "http://127.0.0.1/video/BV1aysM6rEPf",
+])
+def test_bilibili_short_link_worker(tmp_path, monkeypatch, destination):
+    import sys
+    from contextlib import contextmanager
+
+    import yt_dlp
+
+    @contextmanager
+    def stream(method, url, *, timeout, follow_redirects):
+        assert method == "GET" and url == "https://b23.tv/0GI8fRe" and not follow_redirects
+        yield httpx.Response(302, headers={"location": destination})
+
+    class YDL:
+        def __init__(self, options):
+            assert options["noplaylist"] and options["http_chunk_size"] > 0
+        def __enter__(self):
+            return self
+        def __exit__(self, *args):
+            pass
+        def extract_info(self, url, download):
+            assert url == "https://www.bilibili.com/video/BV1aysM6rEPf?p=2" and not download
+            return {"title": "Bilibili video", "subtitles": {"danmaku": [{"ext": "xml"}]}}
+        def process_info(self, info):
+            (tmp_path / "source.mp4").touch()
+
+    monkeypatch.setattr(httpx, "stream", stream)
+    monkeypatch.setattr(yt_dlp, "YoutubeDL", YDL)
+    monkeypatch.setattr(sys, "argv", ["worker", BILIBILI_SHARE, str(tmp_path), "auto", str(tmp_path), "", "360"])
+    if destination.startswith("http://"):
+        assert youtube_file.main() == 1
+        assert not (tmp_path / "source.mp4").exists()
+    else:
+        assert youtube_file.main() == 0
+        metadata = json.loads((tmp_path / "metadata.json").read_text())
+        assert metadata["title"] == "Bilibili video" and not metadata["subtitles"]
+        assert (tmp_path / "source.mp4").is_file()
+
+
 async def test_download_failure_does_not_start_dubber(tmp_path, monkeypatch):
     async def fail(*args, **kwargs):
         raise FileDubbingError("利用できる字幕がありません。")
-    monkeypatch.setattr(file_jobs, "download_youtube", fail)
+    monkeypatch.setattr(file_jobs, "download_video", fail)
     jobs = file_jobs.FileDubbingJobs(Settings(data=tmp_path), lambda *_: pytest.fail("must not dub"))
     jobs.start(FileDubbingOptions(Path(""), Path(""), tmp_path / "out.mp4"), youtube_url="https://youtu.be/abcdefghijk")
     await jobs.task
@@ -150,7 +197,7 @@ async def test_youtube_without_captions_is_dubbed_from_transcribed_speech(tmp_pa
         async def run(self):
             return {"summary": {"ready": 1}, "speakers": {}}
 
-    monkeypatch.setattr(file_jobs, "download_youtube", download)
+    monkeypatch.setattr(file_jobs, "download_video", download)
     jobs = file_jobs.FileDubbingJobs(Settings(data=tmp_path), Dubber)
     jobs.start(FileDubbingOptions(Path(""), Path(""), tmp_path / "out.mp4"), youtube_url="https://youtu.be/abcdefghijk")
     await jobs.task
@@ -173,7 +220,7 @@ async def test_download_worker_imports_without_pythonpath_and_hides_errors(tmp_p
         captured.extend(args)
         # Run the actual worker with an empty PYTHONPATH. Malformed ID has no network access.
         probe = list(args)
-        probe[probe.index("abcdefghijk")] = "invalid"
+        probe[probe.index("https://youtu.be/abcdefghijk")] = "invalid"
         with pytest.raises(ProcessError) as error:
             await run_process(*probe, timeout=10)
         assert "ModuleNotFoundError" not in str(error.value)
@@ -184,7 +231,7 @@ async def test_download_worker_imports_without_pythonpath_and_hides_errors(tmp_p
     monkeypatch.delenv("PYTHONPATH", raising=False)
     from transiroyt import download_progress
     monkeypatch.setattr(download_progress, "run_process", inspect_worker)
-    await youtube_file.download_youtube(Settings(), "https://youtu.be/abcdefghijk", tmp_path)
+    await youtube_file.download_video(Settings(), "https://youtu.be/abcdefghijk", tmp_path)
     assert captured[0] == sys.executable
 
 
@@ -208,7 +255,7 @@ def test_video_without_original_captions_is_downloaded_for_transcription(tmp_pat
             (tmp_path / "source.mp4").write_bytes(b"video")
 
     monkeypatch.setattr(yt_dlp, "YoutubeDL", YDL)
-    result = youtube_file.download_once(Settings(), "abcdefghijk", tmp_path, "auto")
+    result = youtube_file.download_once(Settings(), "https://www.youtube.com/watch?v=abcdefghijk", tmp_path, "auto")
     assert result == {"language": None, "subtitles": False, "title": "No captions",
                       "uploader": None, "thumbnail_url": None}
     assert not (tmp_path / "source.srt").exists()
@@ -233,7 +280,7 @@ def test_unavailable_source_does_not_download_video(tmp_path, monkeypatch, info,
 
     monkeypatch.setattr(yt_dlp, "YoutubeDL", YDL)
     with pytest.raises(CaptionError, match=message):
-        youtube_file.download_once(Settings(), "abcdefghijk", tmp_path, "auto")
+        youtube_file.download_once(Settings(), "https://www.youtube.com/watch?v=abcdefghijk", tmp_path, "auto")
 
 
 async def test_cancellation_kills_download_process_group(tmp_path):
@@ -310,6 +357,20 @@ def test_invalid_quality_rejected(quality):
         youtube_file.video_format(quality)
 
 
+def test_bilibili_portrait_quality_uses_short_edge():
+    import yt_dlp
+
+    formats = [{"format_id": str(width), "url": f"https://example.com/{width}", "ext": "mp4",
+                "width": width, "height": width * 16 // 9, "vcodec": "h264", "acodec": "none"}
+               for width in [360, 480, 1080]]
+    formats.append({"format_id": "audio", "url": "https://example.com/audio", "ext": "m4a",
+                    "vcodec": "none", "acodec": "aac"})
+    with yt_dlp.YoutubeDL({"quiet": True, "format": youtube_file.video_format("360", bilibili=True)}) as ydl:
+        result = ydl.process_ie_result({"id": "portrait", "title": "Portrait", "formats": formats}, download=False)
+    assert (result["width"], result["height"]) == (360, 640)
+    assert result["format_id"] == "360+audio"
+
+
 def test_consumer_youtube_requires_bundled_node_and_pins_ffmpeg(tmp_path):
     from transiroyt.captions import CaptionError, _youtube_options
 
@@ -341,7 +402,7 @@ def test_worker_reports_http_failures_without_signed_urls(tmp_path, monkeypatch,
         raise error
 
     monkeypatch.setattr(youtube_file, "download_once", fail)
-    monkeypatch.setattr(sys, "argv", ["worker", "abcdefghijk", str(tmp_path), "auto", str(tmp_path), "", "360"])
+    monkeypatch.setattr(sys, "argv", ["worker", "https://youtu.be/abcdefghijk", str(tmp_path), "auto", str(tmp_path), "", "360"])
     assert youtube_file.main() == 1
     message = capsys.readouterr().err.strip()
     assert message == (youtube_file.RATE_LIMIT_MESSAGE if status == 429 else youtube_file.GENERIC_MESSAGE)

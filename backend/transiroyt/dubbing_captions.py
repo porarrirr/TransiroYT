@@ -32,12 +32,13 @@ HEARD_AFTER_SECONDS = 3.0
 EVENT_TOLERANCE = 0.05
 
 
-def speaker_segments(lines: list[SpeakerLine]) -> list[tuple[str | None, Cue]]:
+def speaker_segments(lines: list[SpeakerLine], *, join_short=True) -> list[tuple[str | None, Cue]]:
     """Sentences of one speaker's turn; utterances never span a change of speaker.
 
     Each sentence keeps its own anchor on the source clock, from its captions,
     so a long monologue stays in step with the picture. Translation still sees
-    the neighbouring sentences as context.
+    the neighbouring sentences as context. Subtitles need no time to be spoken
+    in: without ``join_short`` every sentence stays on its own.
     """
     result, run = [], []
 
@@ -48,7 +49,7 @@ def speaker_segments(lines: list[SpeakerLine]) -> list[tuple[str | None, Cue]]:
         cues[0].boundary_before = run[0].boundary_before
         merged: list[Cue] = []
         for sentence in group_sentences(cues, max_seconds=SENTENCE_MAX_SECONDS):
-            if merged and not sentence.boundary_before:
+            if join_short and merged and not sentence.boundary_before:
                 previous = merged[-1]
                 short = (previous.end - previous.start < MIN_DUB_SECONDS
                          or sentence.end - sentence.start < SHORT_SENTENCE_SECONDS / 2)

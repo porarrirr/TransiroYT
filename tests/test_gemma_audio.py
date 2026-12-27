@@ -291,3 +291,55 @@ def test_local_fallback_accepts_japanese_translation_and_context_labels():
     from transiroyt.gemma_audio import validate_local_response
     assert validate_local_response('{"T1":"断ります"}', {"properties": {"T1": {}}}) == '{"T1":"断ります"}'
     assert validate_local_response('{"L2":"unknown"}', {"properties": {"L2": {}}}) == '{"L2":"unknown"}'
+
+
+@pytest.mark.parametrize("cached", [True, False])
+async def test_cached_model_skips_download_worker_on_startup(tmp_path, monkeypatch, cached):
+    import huggingface_hub
+    from transiroyt import gemma_audio, model_downloads
+
+    downloads = []
+
+    class Process:
+        returncode, pid = None, 12345
+
+        def kill(self):
+            self.returncode = -9
+
+        async def wait(self):
+            return self.returncode
+
+    async def spawn(*args, **kwargs):
+        return Process()
+
+    class Client:
+        def __init__(self, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            pass
+
+        async def get(self, *args, **kwargs):
+            return SimpleNamespace(status_code=200)
+
+    async def fake_download(settings, resource, progress=None):
+        downloads.append(resource)
+
+    monkeypatch.setattr(huggingface_hub, "try_to_load_from_cache",
+                        lambda repo, name, **kw: str(tmp_path / name) if cached else None)
+    monkeypatch.setattr(model_downloads, "download_model", fake_download)
+    monkeypatch.setattr(gemma_audio, "llama_server_binary", lambda: "test-llama-server")
+    monkeypatch.setattr(gemma_audio, "model_file", lambda *a, **k: tmp_path / "model.gguf")
+    monkeypatch.setattr(gemma_audio.asyncio, "create_subprocess_exec", spawn)
+    monkeypatch.setattr(gemma_audio.httpx, "AsyncClient", Client)
+
+    events = []
+    gemma = GemmaAudio(Settings(data=tmp_path), allow_download=True, download_progress=events.append)
+    try:
+        await gemma.start()
+    finally:
+        await gemma.close()
+    assert downloads == ([] if cached else ["gemma"])

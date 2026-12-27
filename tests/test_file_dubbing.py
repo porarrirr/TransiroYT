@@ -8,6 +8,7 @@ import math
 import os
 import shutil
 import subprocess
+import tempfile
 import wave
 from pathlib import Path
 
@@ -67,14 +68,24 @@ def write_srt(path, script=SCRIPT):
                               for i, (_, a, b, text) in enumerate(script)), encoding="utf-8")
 
 
+_VIDEO_CACHE_DIR = tempfile.TemporaryDirectory()
+_VIDEO_CACHE: dict[tuple[float, float], Path] = {}
+
+
 def write_video(path, seconds=18.0, frequency=440):
     # A 440 Hz tone at a known level stands in for the original soundtrack.
-    subprocess.run(["ffmpeg", "-nostdin", "-loglevel", "error", "-y",
-                    "-f", "lavfi", "-i", f"color=c=black:s=160x90:r=10:d={seconds}",
-                    "-f", "lavfi", "-i", f"sine=f={frequency}:d={seconds}:sample_rate=48000",
-                    "-filter_complex", "[1:a]volume=0.5[a]", "-map", "0:v", "-map", "[a]",
-                    "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k",
-                    "-shortest", str(path)], check=True)
+    key = (float(seconds), float(frequency))
+    cached = _VIDEO_CACHE.get(key)
+    if cached is None or not cached.is_file():
+        cached = Path(_VIDEO_CACHE_DIR.name) / f"fixture-{len(_VIDEO_CACHE)}.mp4"
+        subprocess.run(["ffmpeg", "-nostdin", "-loglevel", "error", "-y",
+                        "-f", "lavfi", "-i", f"color=c=black:s=160x90:r=10:d={seconds}",
+                        "-f", "lavfi", "-i", f"sine=f={frequency}:d={seconds}:sample_rate=48000",
+                        "-filter_complex", "[1:a]volume=0.5[a]", "-map", "0:v", "-map", "[a]",
+                        "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k",
+                        "-shortest", str(cached)], check=True)
+        _VIDEO_CACHE[key] = cached
+    shutil.copy2(cached, path)
 
 
 def voice_at(script, start, end):
